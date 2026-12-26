@@ -1,7 +1,7 @@
 <template>
   <div class="page">
-    <!-- Full-Screen 212x520 Real Apple Maps (streamed live from iPhone) -->
-    <stack class="full-stack" onclick="onScreenTap">
+    <!-- Full-Screen 212x520 Real Apple Maps (swipe to pan map, tap to dismiss popup or recenter!) -->
+    <stack class="full-stack" ontouchstart="onTouchStart" ontouchend="onTouchEnd">
       <!-- Layer 1: Full-bleed 212x520 Map Image (live Apple Maps JPEG from iPhone) -->
       <image class="full-map-img" src="{{ activeMapSrc }}"></image>
 
@@ -118,7 +118,9 @@ export default {
     liveSlot: 0,
     liveFramesCount: 0,
     rxProgressText: '',
-    phoneConnected: false
+    phoneConnected: false,
+    isPanned: false,
+    popupDismissed: false
   },
 
   computed: {
@@ -169,7 +171,7 @@ export default {
       return base
     },
     showTurnPopup() {
-      return this.isActive && this.alertLevel >= 1
+      return this.isActive && this.alertLevel >= 1 && !this.popupDismissed
     },
     popupBg() {
       if (this.alertLevel === 3) return 'rgba(128, 10, 16, 0.94)'
@@ -190,11 +192,13 @@ export default {
       return `${(this.remainingMeters / 1000).toFixed(1)}km`
     },
     statusBadgeText() {
+      if (this.isPanned) return 'VỀ GIỮA'
       if (this.rxProgressText) return this.rxProgressText
       if (this.liveFramesCount > 0) return 'LIVE'
       return this.phoneConnected ? 'SYNC' : 'WAIT'
     },
     statusBadgeColor() {
+      if (this.isPanned) return '#24B2FF'
       if (this.liveFramesCount > 0) return '#30D158'
       return this.phoneConnected ? '#24B2FF' : '#9CA3AF'
     }
@@ -205,6 +209,9 @@ export default {
     this.imgId = -1
     this.imgTotal = 0
     this.imgReceived = 0
+    this.touchStartX = 0
+    this.touchStartY = 0
+    this.lastPopupAlertKey = ''
     this.keepAwake(true)
     this.updateClock()
     this.clockTimer = setInterval(() => {
@@ -221,6 +228,7 @@ export default {
 
   onDestroy() {
     if (this.clockTimer) clearInterval(this.clockTimer)
+    if (this.panResetTimer) clearTimeout(this.panResetTimer)
     this.keepAwake(false)
   },
 
@@ -268,19 +276,80 @@ export default {
     } catch (err) {}
   },
 
-  requestSyncFromPhone() {
+  sendWatchCommand(obj) {
     try {
       if (this.conn && this.conn.send) {
         this.conn.send({
-          data: JSON.stringify({ req: 'sync' })
+          data: JSON.stringify(obj)
         })
       }
     } catch (e) {}
   },
 
-  onScreenTap() {
-    // Keep display continuously on and ask iPhone for an immediate fresh map snapshot
+  requestSyncFromPhone() {
+    this.sendWatchCommand({ req: 'sync' })
+  },
+
+  onTouchStart(e) {
     this.keepAwake(true)
+    const pt = (e && e.touches && e.touches[0]) || (e && e.changedTouches && e.changedTouches[0])
+    if (pt) {
+      this.touchStartX = pt.clientX || 0
+      this.touchStartY = pt.clientY || 0
+    }
+  },
+
+  onTouchEnd(e) {
+    const pt = (e && e.changedTouches && e.changedTouches[0]) || (e && e.touches && e.touches[0])
+    if (!pt) {
+      this.handleQuickTap()
+      return
+    }
+    const endX = pt.clientX || 0
+    const endY = pt.clientY || 0
+    const dxPx = endX - this.touchStartX
+    const dyPx = endY - this.touchStartY
+    const absX = Math.abs(dxPx)
+    const absY = Math.abs(dyPx)
+
+    // Ignore left-edge system back swipe (startX < 28 & swipe right)
+    if (this.touchStartX < 28 && dxPx > 32) return
+
+    if (absX < 26 && absY < 26) {
+      this.handleQuickTap()
+      return
+    }
+
+    // Swipe on watch -> pan live Apple Maps on iPhone and stream the shifted region!
+    // Natural map drag: dragging finger DOWN moves map viewport UP (forward along road)
+    let panDx = 0
+    let panDy = 0
+    if (absY >= absX) {
+      panDy = dyPx > 0 ? 1 : -1
+    } else {
+      panDx = dxPx > 0 ? -1 : 1
+    }
+    this.isPanned = true
+    this.popupDismissed = true
+    if (this.panResetTimer) clearTimeout(this.panResetTimer)
+    this.panResetTimer = setTimeout(() => {
+      this.isPanned = false
+    }, 15000)
+    this.sendWatchCommand({ req: 'pan', dx: panDx, dy: panDy })
+  },
+
+  handleQuickTap() {
+    this.keepAwake(true)
+    if (this.showTurnPopup) {
+      // Tap once to dismiss the center turn popup and inspect the map underneath
+      this.popupDismissed = true
+      return
+    }
+    if (this.isPanned) {
+      this.isPanned = false
+      this.sendWatchCommand({ req: 'center' })
+      return
+    }
     this.requestSyncFromPhone()
   },
 
@@ -355,6 +424,14 @@ export default {
     if (this.alertLevel !== nextAlrt) this.alertLevel = nextAlrt
     const nextEx = p.ex || 0
     if (this.exitNumber !== nextEx) this.exitNumber = nextEx
+    // Automatically re-enable turn popup when entering a brand new turn alert
+    const popupKey = `${nextDir}|${nextAlrt}|${p.road || ''}`
+    if (nextAlrt === 0) {
+      if (this.popupDismissed) this.popupDismissed = false
+    } else if (popupKey !== this.lastPopupAlertKey) {
+      this.lastPopupAlertKey = popupKey
+      if (this.popupDismissed) this.popupDismissed = false
+    }
     if (p.vib > 0) this.triggerHaptic(p.vib)
   },
 

@@ -23,10 +23,14 @@ struct ContentView: View {
     @State private var showBandPreview = true
     @State private var showSpeedOverrideDialog = false
     @State private var incomingLinkBanner: String?
+    @State private var isFollowingCamera: Bool = true
     @State private var lastSnapshotTime: Date = .distantPast
     @State private var lastSnapshotLocation: CLLocation?
     @State private var lastSnapshotHeading: Double = -999
     @State private var isRenderingSnapshot: Bool = false
+    @State private var watchPanForwardMeters: Double = 0
+    @State private var watchPanRightMeters: Double = 0
+    @State private var watchPanResetTask: Task<Void, Never>?
 
     private var effectiveSpeedLimit: Int? {
         speedService.currentSpeedLimit?.limitKmh
@@ -83,6 +87,22 @@ struct ContentView: View {
                     MapCompass()
                     MapScaleView()
                 }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 10)
+                        .onChanged { _ in
+                            if navService.isNavigating && isFollowingCamera {
+                                isFollowingCamera = false
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .onChanged { _ in
+                            if navService.isNavigating && isFollowingCamera {
+                                isFollowingCamera = false
+                            }
+                        }
+                )
                 .onTapGesture { screenPoint in
                     guard !navService.isNavigating else { return }
                     if let coord = proxy.convert(screenPoint, from: .local) {
@@ -168,11 +188,24 @@ struct ContentView: View {
                             Button {
                                 recenterCamera()
                             } label: {
-                                Image(systemName: "location.north.fill")
-                                    .font(.headline)
-                                    .frame(width: 44, height: 44)
-                                    .background(.ultraThinMaterial, in: Circle())
-                                    .foregroundStyle(.white)
+                                if navService.isNavigating && !isFollowingCamera {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "location.north.fill")
+                                            .font(.subheadline.bold())
+                                        Text("Về giữa")
+                                            .font(.caption.bold())
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 44)
+                                    .background(Color.cyan, in: Capsule())
+                                    .foregroundStyle(Color.black)
+                                } else {
+                                    Image(systemName: "location.north.fill")
+                                        .font(.headline)
+                                        .frame(width: 44, height: 44)
+                                        .background(.ultraThinMaterial, in: Circle())
+                                        .foregroundStyle(.white)
+                                }
                             }
                         }
                     }
@@ -212,6 +245,9 @@ struct ContentView: View {
             locationManager.startUpdating(backgroundEnabled: false)
             bandManager.onBandReadyForMap = {
                 pushCurrentMapAndTelemetry(force: true)
+            }
+            bandManager.onBandMapCommand = { cmd in
+                handleWatchMapCommand(cmd)
             }
         }
         .task(id: bandManager.isVelaAppReady) {
@@ -703,6 +739,7 @@ struct ContentView: View {
     private func startRealNavigation() {
         locationManager.stopSimulation()
         locationManager.startUpdating(backgroundEnabled: true)
+        isFollowingCamera = true
         navService.startNavigation()
         if let dest = navService.selectedDestination, let route = navService.activeRoute {
             voiceService.announceRouteStart(
@@ -724,6 +761,7 @@ struct ContentView: View {
         let coords = navService.activeRouteCoordinates
         guard coords.count >= 2 else { return }
         locationManager.startUpdating(backgroundEnabled: true)
+        isFollowingCamera = true
         navService.startNavigation()
         if let dest = navService.selectedDestination, let route = navService.activeRoute {
             voiceService.announceRouteStart(
@@ -757,6 +795,7 @@ struct ContentView: View {
     }
 
     private func recenterCamera() {
+        isFollowingCamera = true
         guard let loc = locationManager.currentLocation else { return }
         withAnimation(.easeInOut(duration: 0.45)) {
             if navService.isNavigating {
@@ -816,8 +855,8 @@ struct ContentView: View {
             )
         }
 
-        // 4. Follow-heading 3D camera on iPhone 12 Pro (skip GPU work when phone is locked in pocket!)
-        if scenePhase == .active {
+        // 4. Follow-heading 3D camera on iPhone 12 Pro (paused automatically whenever user pans/zooms map!)
+        if scenePhase == .active && isFollowingCamera {
             cameraPosition = .camera(
                 MapCamera(
                     centerCoordinate: location.coordinate,
@@ -953,6 +992,8 @@ struct ContentView: View {
         let zoomM = approachingComplexTurn
             ? 210.0
             : max(320, Double(bandManager.config.miniMapZoomMeters))
+        let panFwd = watchPanForwardMeters
+        let panRight = watchPanRightMeters
         Task {
             defer { isRenderingSnapshot = false }
             if let jpeg = await MiniMapRenderer.renderLiveAppleMapJPEG(
@@ -960,10 +1001,39 @@ struct ContentView: View {
                 userLocation: coordinate,
                 headingDegrees: heading,
                 nextTurnCoordinate: turnCoord,
-                zoomMeters: zoomM
+                zoomMeters: zoomM,
+                panForwardMeters: panFwd,
+                panRightMeters: panRight
             ) {
                 bandManager.pushLiveMapSnapshotIfDue(jpeg, force: force)
             }
+        }
+    }
+
+    private func handleWatchMapCommand(_ cmd: MiBandManager.WatchMapCommand) {
+        switch cmd {
+        case .pan(let dx, let dy):
+            // Dragging finger DOWN on watch pans map UP (looks further ahead along route), just like Google/Apple Maps!
+            watchPanForwardMeters = max(-1000, min(1400, watchPanForwardMeters + Double(dy) * 220))
+            watchPanRightMeters = max(-1000, min(1000, watchPanRightMeters + Double(dx) * 180))
+            watchPanResetTask?.cancel()
+            watchPanResetTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard !Task.isCancelled else { return }
+                watchPanForwardMeters = 0
+                watchPanRightMeters = 0
+                pushCurrentMapAndTelemetry(force: true)
+            }
+            pushCurrentMapAndTelemetry(force: true)
+
+        case .center:
+            watchPanResetTask?.cancel()
+            watchPanForwardMeters = 0
+            watchPanRightMeters = 0
+            pushCurrentMapAndTelemetry(force: true)
+
+        case .sync:
+            pushCurrentMapAndTelemetry(force: true)
         }
     }
 }

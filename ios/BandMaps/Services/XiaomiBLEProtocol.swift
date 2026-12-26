@@ -474,6 +474,16 @@ final class XiaomiBLEProtocol {
         return buildSendRawPhoneMessageCommand(packageName: packageName, fingerprint: fingerprint, content: jsonData)
     }
 
+    /// Parses incoming 20/9 (`SEND_WEAR_MESSAGE`): `thirdparty_app(22).message_content(9).content(2)`
+    static func parseWearMessageContent(from commandBody: Data) -> Data? {
+        let root = ProtobufReader.parse(commandBody)
+        guard let tpBytes = root.first(where: { $0.fieldNumber == 22 })?.bytesValue else { return nil }
+        let tpFields = ProtobufReader.parse(tpBytes)
+        guard let msgBytes = tpFields.first(where: { $0.fieldNumber == 9 })?.bytesValue else { return nil }
+        let msgFields = ProtobufReader.parse(msgBytes)
+        return msgFields.first(where: { $0.fieldNumber == 2 })?.bytesValue
+    }
+
     /// 20/8: SEND_PHONE_MESSAGE — delivers raw UTF-8 JSON bytes (e.g. live Apple Maps JPEG chunks) to `.rpk`
     func buildSendRawPhoneMessageCommand(packageName: String, fingerprint: Data, content: Data) -> Data {
         var cmd = ProtobufWriter()

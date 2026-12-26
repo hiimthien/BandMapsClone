@@ -18,7 +18,9 @@ struct MiniMapRenderer {
         userLocation: CLLocationCoordinate2D,
         headingDegrees: Double,
         nextTurnCoordinate: CLLocationCoordinate2D?,
-        zoomMeters: Double = 360
+        zoomMeters: Double = 360,
+        panForwardMeters: Double = 0,
+        panRightMeters: Double = 0
     ) async -> Data? {
         let mapSize = CGSize(width: 212, height: 520)
         let options = MKMapSnapshotter.Options()
@@ -29,11 +31,13 @@ struct MiniMapRenderer {
         options.showsBuildings = false
         options.pointOfInterestFilter = .includingAll
 
-        // Shift center slightly ahead of user along current heading so rider sees ~70% road ahead
-        let aheadMeters = zoomMeters * 0.28
+        // Shift center ahead along heading + any user watch-swipe pan offset (heading-relative!)
+        let forwardMeters = (zoomMeters * 0.28) + panForwardMeters
         let rad = headingDegrees * .pi / 180.0
-        let dLat = (aheadMeters * cos(rad)) / 111_132.92
-        let dLon = (aheadMeters * sin(rad)) / (111_412.84 * max(0.2, cos(userLocation.latitude * .pi / 180.0)))
+        let northMeters = forwardMeters * cos(rad) - panRightMeters * sin(rad)
+        let eastMeters = forwardMeters * sin(rad) + panRightMeters * cos(rad)
+        let dLat = northMeters / 111_132.92
+        let dLon = eastMeters / (111_412.84 * max(0.2, cos(userLocation.latitude * .pi / 180.0)))
         let cameraCenter = CLLocationCoordinate2D(
             latitude: userLocation.latitude + dLat,
             longitude: userLocation.longitude + dLon

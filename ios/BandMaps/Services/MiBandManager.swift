@@ -40,8 +40,16 @@ final class MiBandManager: NSObject, ObservableObject {
     @Published var lastSyncTimestamp: Date?
     @Published var logs: [BLELogEntry] = []
 
+    enum WatchMapCommand {
+        case sync
+        case center
+        case pan(dx: Int, dy: Int)
+    }
+
     /// Fired whenever Mi Band 10 is authenticated and `com.bandmaps.vela` is ready (or asks for a sync)
     var onBandReadyForMap: (@MainActor () -> Void)?
+    /// Fired when the user swipes or taps on Mi Band 10 to pan/recenter the live Apple Map
+    var onBandMapCommand: (@MainActor (WatchMapCommand) -> Void)?
 
     private struct PendingL1Frame {
         let seq: UInt8
@@ -681,9 +689,25 @@ final class MiBandManager: NSObject, ObservableObject {
                 onBandReadyForMap?()
             }
 
-        case (20, 9): // SEND_WEAR_MESSAGE: QuickApp sent a sync request ping
+        case (20, 9): // SEND_WEAR_MESSAGE: QuickApp sent a sync / pan / center command
+            if let raw = XiaomiBLEProtocol.parseWearMessageContent(from: body),
+               let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+               let req = obj["req"] as? String {
+                if req == "pan" {
+                    let dx = (obj["dx"] as? Int) ?? 0
+                    let dy = (obj["dy"] as? Int) ?? 0
+                    log(.rx, "← Mi Band 10 kéo map (dx=\(dx), dy=\(dy)).")
+                    onBandMapCommand?(.pan(dx: dx, dy: dy))
+                    return
+                } else if req == "center" {
+                    log(.rx, "← Mi Band 10 về giữa vị trí GPS.")
+                    onBandMapCommand?(.center)
+                    return
+                }
+            }
             log(.rx, "← Mi Band 10 yêu cầu làm mới bản đồ.")
             sendPayloadToVelaAppIfReady(latestPayload)
+            onBandMapCommand?(.sync)
             onBandReadyForMap?()
 
         default:

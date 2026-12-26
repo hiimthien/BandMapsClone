@@ -1,0 +1,14 @@
+# Xcode / macOS
+.DS_Store
+ios/BandMaps.xcodeproj/
+ios/build/
+ios/dist/
+*.ipa
+*.xcarchive
+*.xcuserstate
+
+# Vela QuickApp
+vela-rpk/node_modules/
+vela-rpk/build/
+vela-rpk/dist/
+*.rpk

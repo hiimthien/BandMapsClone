@@ -1,0 +1,10 @@
+<script>
+export default {
+  onCreate() {
+    console.info('BandMaps Vela QuickApp created for Xiaomi Smart Band 10 (212x520)')
+  },
+  onDestroy() {
+    console.info('BandMaps Vela QuickApp destroyed')
+  }
+}
+</script>

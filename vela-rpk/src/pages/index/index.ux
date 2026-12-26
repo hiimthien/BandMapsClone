@@ -1,0 +1,416 @@
+<template>
+  <div class="root" style="background-color: {{ bgColor }}">
+    <!-- Top Header: Clock & Speed Limit Sign -->
+    <div class="header">
+      <text class="clock">{{ clockText }}</text>
+      <div class="limit-sign" if="{{ speedLimit > 0 }}">
+        <text class="limit-text">{{ speedLimit }}</text>
+      </div>
+    </div>
+
+    <!-- Turn Arrow + Next-Next Turn Badge + Distance + Road Name -->
+    <div class="maneuver-block" onclick="toggleDemoMode">
+      <div class="arrow-row">
+        <canvas id="arrowCanvas" class="arrow-canvas"></canvas>
+        <div class="next-pill" if="{{ isActive && nextDir }}">
+          <text class="next-label">SAU ĐÓ</text>
+          <canvas id="nextArrowCanvas" class="next-arrow-canvas"></canvas>
+        </div>
+      </div>
+      <text class="dist-text">{{ distanceLabel }}</text>
+      <text class="road-text">{{ roadName }}</text>
+    </div>
+
+    <!-- Live Vector Mini-Map Canvas (tap to toggle Sunlight High-Contrast Mode on wrist) -->
+    <div class="map-box" style="border-color: {{ accentColor }}" onclick="toggleSunlightMode">
+      <canvas id="mapCanvas" class="map-canvas"></canvas>
+    </div>
+
+    <!-- Route Completion Progress Bar -->
+    <div class="progress-track" if="{{ isActive }}">
+      <div class="progress-fill" style="width: {{ progressPx }}px; background-color: {{ accentColor }}"></div>
+    </div>
+
+    <!-- Bottom Telemetry: Current Speed & ETA -->
+    <div class="footer">
+      <div class="speed-group">
+        <text class="speed-val" style="color: {{ speedColor }}">{{ currentSpeed }}</text>
+        <text class="speed-unit">km/h</text>
+      </div>
+      <div class="eta-group" if="{{ isActive }}">
+        <text class="eta-val">{{ etaMinutes }}p</text>
+        <text class="rem-val">{{ remainingLabel }}</text>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+import interconnect from '@system.interconnect'
+import vibrator from '@system.vibrator'
+import brightness from '@system.brightness'
+import { drawTurnArrow, drawMiniMap } from '../../common/renderer'
+
+export default {
+  private: {
+    clockText: '19:40',
+    isActive: false,
+    dir: 'S',
+    nextDir: '',
+    progressPercent: 0,
+    sunlightMode: false,
+    distanceMeters: 0,
+    remainingMeters: 0,
+    etaMinutes: 0,
+    roadName: 'Đang chờ iPhone...',
+    currentSpeed: 0,
+    speedLimit: 50,
+    alertLevel: 0,
+    pts: [],
+    turnPt: null,
+    demoRunning: false
+  },
+
+  computed: {
+    bgColor() {
+      if (this.alertLevel === 3) return '#6B060B' // Overspeed Red Flash
+      if (this.alertLevel === 2) return this.sunlightMode ? '#004D2D' : '#003826'
+      if (this.alertLevel === 1) return this.sunlightMode ? '#522C00' : '#3D2400'
+      return this.sunlightMode ? '#0B1018' : '#000000'
+    },
+    accentColor() {
+      if (this.alertLevel === 3) return '#FF3B30'
+      if (this.alertLevel === 2) return '#30D158'
+      if (this.alertLevel === 1) return '#FF9F0A'
+      return this.sunlightMode ? '#FFD60A' : '#00E5FF'
+    },
+    speedColor() {
+      return this.alertLevel === 3 ? '#FF453A' : '#FFFFFF'
+    },
+    progressPx() {
+      const clamped = Math.max(4, Math.min(100, this.progressPercent || 0))
+      return Math.round((clamped / 100) * 156)
+    },
+    distanceLabel() {
+      if (!this.isActive) return 'BandMaps'
+      if (this.distanceMeters < 1000) return `${this.distanceMeters} m`
+      return `${(this.distanceMeters / 1000).toFixed(1)} km`
+    },
+    remainingLabel() {
+      if (this.remainingMeters < 1000) return `${this.remainingMeters}m`
+      return `${(this.remainingMeters / 1000).toFixed(1)}km`
+    }
+  },
+
+  onInit() {
+    this.updateClock()
+    this.clockTimer = setInterval(() => this.updateClock(), 15000)
+    this.setupInterconnect()
+  },
+
+  onReady() {
+    try {
+      brightness.setKeepScreenOn({ keepScreenOn: true })
+    } catch (e) {}
+    this.redrawCanvases()
+  },
+
+  onDestroy() {
+    if (this.clockTimer) clearInterval(this.clockTimer)
+    if (this.demoTimer) clearInterval(this.demoTimer)
+    try {
+      brightness.setKeepScreenOn({ keepScreenOn: false })
+    } catch (e) {}
+  },
+
+  setupInterconnect() {
+    try {
+      this.conn = interconnect.instance()
+      this.conn.onmessage = (event) => {
+        const raw = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
+        this.applyPayload(raw)
+      }
+      this.conn.onopen = () => {
+        this.roadName = 'Đã kết nối iPhone'
+      }
+      this.conn.onclose = () => {
+        this.roadName = 'Mất kết nối BLE'
+      }
+    } catch (err) {
+      this.roadName = 'Chạm mũi tên: Demo'
+    }
+  },
+
+  applyPayload(p) {
+    if (!p) return
+    this.isActive = p.act === 1
+    this.dir = p.dir || 'S'
+    this.nextDir = p.ndir || ''
+    this.progressPercent = p.prg || 0
+    if (typeof p.sun === 'number') {
+      this.sunlightMode = p.sun === 1
+    }
+    this.distanceMeters = p.dist || 0
+    this.remainingMeters = p.rem || 0
+    this.etaMinutes = p.eta || 0
+    this.roadName = p.road || 'Tiếp tục đi thẳng'
+    this.currentSpeed = p.spd || 0
+    this.speedLimit = p.lim || 0
+    this.alertLevel = p.alrt || 0
+    this.pts = Array.isArray(p.pts) ? p.pts : []
+    this.turnPt = Array.isArray(p.turnPt) ? p.turnPt : null
+
+    if (p.vib > 0) {
+      this.triggerHaptic(p.vib)
+    }
+    this.redrawCanvases()
+  },
+
+  toggleSunlightMode() {
+    this.sunlightMode = !this.sunlightMode
+    this.redrawCanvases()
+  },
+
+  triggerHaptic(pattern) {
+    try {
+      if (pattern >= 3) {
+        vibrator.vibrate({ mode: 'long' })
+      } else if (pattern === 2) {
+        vibrator.vibrate({ mode: 'short' })
+        setTimeout(() => vibrator.vibrate({ mode: 'short' }), 220)
+      } else {
+        vibrator.vibrate({ mode: 'short' })
+      }
+    } catch (e) {}
+  },
+
+  redrawCanvases() {
+    const arrowEl = this.$element('arrowCanvas')
+    if (arrowEl) {
+      const ctx = arrowEl.getContext('2d')
+      drawTurnArrow(ctx, this.dir, this.accentColor, 66)
+    }
+    const nextArrowEl = this.$element('nextArrowCanvas')
+    if (nextArrowEl && this.nextDir) {
+      const nctx = nextArrowEl.getContext('2d')
+      drawTurnArrow(nctx, this.nextDir, '#FFD60A', 26)
+    }
+    const mapEl = this.$element('mapCanvas')
+    if (mapEl) {
+      const ctx = mapEl.getContext('2d')
+      drawMiniMap(ctx, 192, 192, this.pts, this.turnPt, this.accentColor, this.sunlightMode)
+    }
+  },
+
+  toggleDemoMode() {
+    if (this.demoRunning) {
+      clearInterval(this.demoTimer)
+      this.demoRunning = false
+      return
+    }
+    this.demoRunning = true
+    const frames = [
+      {
+        act: 1, dir: 'R', ndir: 'L', prg: 25, sun: 0,
+        dist: 140, rem: 1800, eta: 6, road: 'Đ. Lê Lợi',
+        spd: 42, lim: 50, alrt: 0, vib: 0,
+        pts: [[106, 215], [106, 150], [106, 95], [150, 75], [190, 55]],
+        turnPt: [106, 95]
+      },
+      {
+        act: 1, dir: 'R', ndir: 'L', prg: 52, sun: 0,
+        dist: 70, rem: 1200, eta: 4, road: 'Đ. Lê Lợi',
+        spd: 46, lim: 50, alrt: 1, vib: 1,
+        pts: [[106, 215], [106, 170], [106, 120], [155, 98], [195, 80]],
+        turnPt: [106, 120]
+      },
+      {
+        act: 1, dir: 'L', ndir: '', prg: 84, sun: 1,
+        dist: 35, rem: 420, eta: 2, road: 'Đ. Nguyễn Huệ',
+        spd: 58, lim: 50, alrt: 3, vib: 3,
+        pts: [[106, 215], [106, 165], [106, 130], [60, 105], [22, 82]],
+        turnPt: [106, 130]
+      }
+    ]
+    let step = 0
+    this.applyPayload(frames[0])
+    this.demoTimer = setInterval(() => {
+      step = (step + 1) % frames.length
+      this.applyPayload(frames[step])
+    }, 2500)
+  },
+
+  updateClock() {
+    const now = new Date()
+    const hh = String(now.getHours()).padStart(2, '0')
+    const mm = String(now.getMinutes()).padStart(2, '0')
+    this.clockText = `${hh}:${mm}`
+  }
+}
+</script>
+
+<style>
+.root {
+  width: 212px;
+  height: 520px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 22px;
+  padding-bottom: 22px;
+}
+
+.header {
+  width: 176px;
+  height: 40px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.clock {
+  font-size: 18px;
+  font-weight: bold;
+  color: #E5E7EB;
+}
+
+.limit-sign {
+  width: 38px;
+  height: 38px;
+  border-radius: 19px;
+  background-color: #FFFFFF;
+  border-width: 4px;
+  border-color: #FF3B30;
+  justify-content: center;
+  align-items: center;
+}
+
+.limit-text {
+  font-size: 15px;
+  font-weight: bold;
+  color: #000000;
+}
+
+.maneuver-block {
+  width: 196px;
+  flex-direction: column;
+  align-items: center;
+}
+
+.arrow-row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.arrow-canvas {
+  width: 66px;
+  height: 66px;
+}
+
+.next-pill {
+  flex-direction: column;
+  align-items: center;
+  padding-left: 6px;
+  padding-right: 6px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  margin-left: 6px;
+  border-radius: 8px;
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
+.next-label {
+  font-size: 9px;
+  font-weight: bold;
+  color: #D1D5DB;
+}
+
+.next-arrow-canvas {
+  width: 26px;
+  height: 26px;
+}
+
+.dist-text {
+  font-size: 30px;
+  font-weight: bold;
+  color: #FFFFFF;
+  lines: 1;
+}
+
+.road-text {
+  font-size: 14px;
+  color: #E5E7EB;
+  lines: 1;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+
+.map-box {
+  width: 192px;
+  height: 192px;
+  border-radius: 22px;
+  border-width: 2px;
+  overflow: hidden;
+  background-color: #0D121B;
+}
+
+.map-canvas {
+  width: 192px;
+  height: 192px;
+}
+
+.progress-track {
+  width: 156px;
+  height: 5px;
+  border-radius: 3px;
+  background-color: rgba(255, 255, 255, 0.18);
+  flex-direction: row;
+}
+
+.progress-fill {
+  height: 5px;
+  border-radius: 3px;
+}
+
+.footer {
+  width: 176px;
+  height: 44px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.speed-group {
+  flex-direction: row;
+  align-items: flex-end;
+}
+
+.speed-val {
+  font-size: 27px;
+  font-weight: bold;
+}
+
+.speed-unit {
+  font-size: 11px;
+  color: #9CA3AF;
+  margin-left: 3px;
+  margin-bottom: 4px;
+}
+
+.eta-group {
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.eta-val {
+  font-size: 16px;
+  font-weight: bold;
+  color: #30D158;
+}
+
+.rem-val {
+  font-size: 12px;
+  color: #9CA3AF;
+}
+</style>

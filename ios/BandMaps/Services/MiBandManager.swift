@@ -377,23 +377,50 @@ final class MiBandManager: NSObject, ObservableObject {
 
         switch (type, subtype) {
         case (1, 26): // Auth Step 1 reply (watch nonce + watch HMAC)
-            guard let authKey = config.authKeyData else {
-                log(.error, "AuthKey không hợp lệ.")
+            // Try primary AuthKey + every candidate key extracted from Mi Fitness caches automatically!
+            var candidateHexes: [String] = []
+            if config.isAuthKeyValid {
+                candidateHexes.append(config.normalizedAuthKeyHex)
+            }
+            for extra in (config.candidateAuthKeys ?? []) {
+                let norm = extra.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+                if norm.count == 32 && !candidateHexes.contains(norm) {
+                    candidateHexes.append(norm)
+                }
+            }
+            guard !candidateHexes.isEmpty else {
+                log(.error, "Chưa có AuthKey hợp lệ.")
                 return
             }
-            switch bleProtocol.handleWatchVerify(
-                commandBody: body,
-                authKey: authKey,
-                deviceName: UIDevice.current.name
-            ) {
-            case .success(let confirmCmd):
-                sendCommand(confirmCmd, encrypted: false)
-                log(.tx, "→ Auth 2/2: HMAC khớp! Đã gửi AES-CCM Confirm...")
-            case .wrongAuthKey:
-                log(.error, "AuthKey không khớp với Mi Band 10! Hãy lấy lại key mới nhất từ Mi Fitness.")
+
+            var lastFailure: XiaomiBLEProtocol.AuthConfirmResult = .wrongAuthKey
+            for hex in candidateHexes {
+                guard let keyData = Self.hexToData(hex) else { continue }
+                let result = bleProtocol.handleWatchVerify(
+                    commandBody: body,
+                    authKey: keyData,
+                    deviceName: UIDevice.current.name
+                )
+                switch result {
+                case .success(let confirmCmd):
+                    if config.normalizedAuthKeyHex != hex {
+                        config.authKeyHex = hex
+                        log(.info, "Đã tự động khớp đúng AuthKey (...\(hex.suffix(6)))!")
+                    }
+                    sendCommand(confirmCmd, encrypted: false)
+                    log(.tx, "→ Auth 2/2: HMAC khớp! Đã gửi AES-CCM Confirm...")
+                    return
+                case .bandHeldByMiFitness:
+                    log(.warning, "Mi Fitness đang giữ kênh BLE! Hãy vuốt tắt Mi Fitness rồi bấm Quét & kết nối lại.")
+                    return
+                case .wrongAuthKey:
+                    lastFailure = .wrongAuthKey
+                }
+            }
+
+            if case .wrongAuthKey = lastFailure {
+                log(.error, "Đã thử \(candidateHexes.count) AuthKey nhưng chưa khớp HMAC Mi Band 10! Hãy mở Mi Fitness bấm Đồng bộ rồi nhập lại từ MHWCahe.")
                 connectionState = config.syncMode == .ancsFallback ? .ancsOnly : .disconnected
-            case .bandHeldByMiFitness:
-                log(.warning, "Mi Fitness đang giữ kênh BLE! Hãy vuốt tắt Mi Fitness rồi bấm Quét & kết nối lại.")
             }
 
         case (1, 27): // Auth Step 2 confirm reply -> AUTHENTICATED!
@@ -559,6 +586,19 @@ final class MiBandManager: NSObject, ObservableObject {
 
     func clearLogs() {
         logs.removeAll()
+    }
+
+    private static func hexToData(_ hex: String) -> Data? {
+        guard hex.count == 32 else { return nil }
+        var data = Data(capacity: 16)
+        var idx = hex.startIndex
+        while idx < hex.endIndex {
+            let next = hex.index(idx, offsetBy: 2)
+            guard let byte = UInt8(hex[idx..<next], radix: 16) else { return nil }
+            data.append(byte)
+            idx = next
+        }
+        return data
     }
 }
 

@@ -1,25 +1,27 @@
 import Foundation
 import SQLite3
 
-/// Extracts Xiaomi Smart Band 9/10 `encryptKey` (32-char AuthKey) and `phone_id`
-/// directly from iOS Files -> "On My iPhone" -> "Mi Fitness"
-/// (supports `MHWCahe/.../manifest.sqlite`, `LocalDeviceListManager`, binary plists / `NSKeyedArchiver`, JSON, and logs).
+/// Extracts ALL candidate Xiaomi Smart Band 9/10 `encryptKey`s from iOS Files -> "On My iPhone" -> "Mi Fitness".
+/// Properly handles YYKVStorage (`VirtualDevice_registerList/manifest.sqlite` + `-wal`/`-shm` + external `data/<filename>`),
+/// `NSKeyedArchiver` (`bplist00`), `LocalDeviceListManager`, JSON, and logs.
 enum MiFitnessKeyImporter {
-    struct ExtractedCredentials {
+    struct ExtractedKey: Equatable {
         let authKeyHex: String
-        let phoneId: String?
-        let deviceHint: String?
+        let deviceName: String?
+        let mac: String?
         let sourceFilename: String
     }
 
     struct ScanReport {
-        let credentials: ExtractedCredentials?
+        let keys: [ExtractedKey]
         let scannedFileCount: Int
+        let diagnostics: String
     }
 
-    static func scanWithReport(urls: [URL]) -> ScanReport {
-        var fileURLs: [URL] = []
+    static func scanAll(urls: [URL]) -> ScanReport {
         var activeScopes: [URL] = []
+        var manifests: [URL] = []
+        var otherFiles: [URL] = []
 
         for url in urls {
             if url.startAccessingSecurityScopedResource() {
@@ -34,16 +36,22 @@ enum MiFitnessKeyImporter {
                 ) {
                     for case let child as URL in enumerator {
                         let vals = try? child.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-                        if vals?.isRegularFile == true {
-                            let size = vals?.fileSize ?? 0
-                            if size > 0 && size < 35_000_000 {
-                                fileURLs.append(child)
-                            }
+                        guard vals?.isRegularFile == true else { continue }
+                        let size = vals?.fileSize ?? 0
+                        guard size > 0 && size < 35_000_000 else { continue }
+                        if child.lastPathComponent == "manifest.sqlite" {
+                            manifests.append(child)
+                        } else {
+                            otherFiles.append(child)
                         }
                     }
                 }
             } else {
-                fileURLs.append(url)
+                if url.lastPathComponent == "manifest.sqlite" {
+                    manifests.append(url)
+                } else {
+                    otherFiles.append(url)
+                }
             }
         }
 
@@ -53,383 +61,242 @@ enum MiFitnessKeyImporter {
             }
         }
 
-        // Prioritize the exact known Mi Fitness iOS key containers first!
-        fileURLs.sort { priorityScore($0) > priorityScore($1) }
+        var collected: [ExtractedKey] = []
+        var notes: [String] = []
 
-        for fileURL in fileURLs {
-            if let creds = inspectFile(fileURL) {
-                return ScanReport(credentials: creds, scannedFileCount: fileURLs.count)
+        func appendUnique(_ key: ExtractedKey) {
+            if !collected.contains(where: { $0.authKeyHex == key.authKeyHex }) {
+                collected.append(key)
             }
         }
-        return ScanReport(credentials: nil, scannedFileCount: fileURLs.count)
+
+        // 1. Prioritize VirtualDevice_registerList/manifest.sqlite (YYKVStorage with -wal/-shm + data/<filename>)
+        manifests.sort {
+            let a = $0.path.lowercased().contains("virtualdevice_registerlist") ? 1 : 0
+            let b = $1.path.lowercased().contains("virtualdevice_registerlist") ? 1 : 0
+            return a > b
+        }
+        for manifest in manifests {
+            let (found, note) = readYYKVManifest(manifest)
+            if !note.isEmpty { notes.append(note) }
+            for k in found { appendUnique(k) }
+        }
+
+        // 2. Also scan LocalDeviceListManager, MHWCahe data blobs, and other files for any newer/additional keys
+        otherFiles.sort { priorityScore($0) > priorityScore($1) }
+        for fileURL in otherFiles {
+            guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else { continue }
+            let name = fileURL.lastPathComponent
+            for k in parsePlistOrJSONKeys(data, sourceName: name) {
+                appendUnique(k)
+            }
+            for k in parseRawTextKeys(data, sourceName: name) {
+                appendUnique(k)
+            }
+        }
+
+        // Put keys that explicitly match "Band 10" or have a MAC suffix first
+        collected.sort { lhs, rhs in
+            let lScore = (lhs.mac != nil ? 2 : 0) + ((lhs.deviceName?.lowercased().contains("band 10") == true) ? 4 : 0)
+            let rScore = (rhs.mac != nil ? 2 : 0) + ((rhs.deviceName?.lowercased().contains("band 10") == true) ? 4 : 0)
+            return lScore > rScore
+        }
+
+        return ScanReport(
+            keys: collected,
+            scannedFileCount: manifests.count + otherFiles.count,
+            diagnostics: notes.joined(separator: " | ")
+        )
     }
 
     private static func priorityScore(_ url: URL) -> Int {
         let p = url.path.lowercased()
-        if p.contains("virtualdevice_registerlist") || p.contains("manifest.sqlite") { return 100 }
+        if p.contains("virtualdevice_registerlist") { return 100 }
         if p.contains("localdevicelist") { return 90 }
         if p.contains("mhwcahe") { return 85 }
         if p.contains("deviceconfig") { return 70 }
-        if p.contains("database") && (p.hasSuffix(".db") || p.hasSuffix(".sqlite")) { return 60 }
         if p.contains("miwdatalog") { return 50 }
         return 10
     }
 
-    private static func inspectFile(_ fileURL: URL) -> ExtractedCredentials? {
-        let name = fileURL.lastPathComponent
-        let ext = fileURL.pathExtension.lowercased()
+    // MARK: - YYKVStorage Manifest Reader (copies manifest.sqlite + -wal + -shm + reads data/<filename>)
 
-        // 1. SQLite database inspection (reads every TEXT and BLOB cell, including embedded bplist00!)
-        if ext == "sqlite" || ext == "db" || ext == "sqlite3" || isSQLiteFile(fileURL) {
-            if let found = inspectSQLite(fileURL) {
-                return found
+    private static func readYYKVManifest(_ manifest: URL) -> ([ExtractedKey], String) {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("bandmaps_yykv_\(UUID().uuidString)")
+        do {
+            try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        } catch {
+            return ([], "mkdir fail")
+        }
+        defer { try? fm.removeItem(at: workDir) }
+
+        for suffix in ["", "-wal", "-shm"] {
+            let src = URL(fileURLWithPath: manifest.path + suffix)
+            if fm.fileExists(atPath: src.path) {
+                try? fm.copyItem(at: src, to: workDir.appendingPathComponent("manifest.sqlite" + suffix))
             }
         }
 
-        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
-            return nil
-        }
-
-        // 2. Direct Binary or XML Property List (including NSKeyedArchiver)
-        if let found = inspectPlistData(data, sourceName: name) {
-            return found
-        }
-
-        // 3. Embedded `bplist00` chunks inside arbitrary container files
-        if let found = inspectEmbeddedBplists(in: data, sourceName: name) {
-            return found
-        }
-
-        // 4. Text / JSON / Log pattern matching
-        return inspectRawTextData(data, sourceName: name)
-    }
-
-    // MARK: - SQLite3 Reader (handles MHWCahe/.../VirtualDevice_registerList/manifest.sqlite)
-
-    private static func isSQLiteFile(_ url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        guard let header = try? handle.read(upToCount: 16), header.count == 16 else { return false }
-        return String(data: header, encoding: .ascii) == "SQLite format 3\0"
-    }
-
-    private static func inspectSQLite(_ fileURL: URL) -> ExtractedCredentials? {
-        // Copy to temp directory if needed so SQLite can open cleanly even under iOS sandbox read-only locks
-        let tempDir = FileManager.default.temporaryDirectory
-        let tempCopy = tempDir.appendingPathComponent("bandmaps_scan_\(UUID().uuidString).sqlite")
-        let targetPath: String
-        if (try? FileManager.default.copyItem(at: fileURL, to: tempCopy)) != nil {
-            targetPath = tempCopy.path
-        } else {
-            targetPath = fileURL.path
-        }
-        defer { try? FileManager.default.removeItem(at: tempCopy) }
-
         var db: OpaquePointer?
-        guard sqlite3_open_v2(targetPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
-            return nil
+        guard sqlite3_open(workDir.appendingPathComponent("manifest.sqlite").path, &db) == SQLITE_OK, let db else {
+            return ([], "open sqlite fail")
         }
         defer { sqlite3_close(db) }
 
-        // List all tables
-        var tableNames: [String] = []
+        var keys: [ExtractedKey] = []
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table';", -1, &stmt, nil) == SQLITE_OK {
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let cStr = sqlite3_column_text(stmt, 0) {
-                    tableNames.append(String(cString: cStr))
+        let sql = "SELECT key, inline_data, filename FROM manifest;"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            return ([], "no manifest table")
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let parentDir = manifest.deletingLastPathComponent()
+        var rowCount = 0
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            rowCount += 1
+            let entryKey = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? "?"
+            var blob = Data()
+            if sqlite3_column_type(stmt, 1) == SQLITE_BLOB,
+               let ptr = sqlite3_column_blob(stmt, 1) {
+                let len = Int(sqlite3_column_bytes(stmt, 1))
+                if len > 0 { blob = Data(bytes: ptr, count: len) }
+            }
+            if blob.isEmpty,
+               let fnPtr = sqlite3_column_text(stmt, 2) {
+                let filename = String(cString: fnPtr)
+                if !filename.isEmpty {
+                    let externalFile = parentDir.appendingPathComponent("data").appendingPathComponent(filename)
+                    if let extData = try? Data(contentsOf: externalFile) {
+                        blob = extData
+                    }
                 }
             }
+            guard !blob.isEmpty else { continue }
+            let found = parsePlistOrJSONKeys(blob, sourceName: "manifest(\(entryKey))")
+            for k in found where !keys.contains(where: { $0.authKeyHex == k.authKeyHex }) {
+                keys.append(k)
+            }
         }
-        sqlite3_finalize(stmt)
 
-        let sourceName = fileURL.lastPathComponent
+        return (keys, "manifest rows=\(rowCount), keys=\(keys.count)")
+    }
 
-        for table in tableNames {
-            let escaped = table.replacingOccurrences(of: "\"", with: "\"\"")
-            var qStmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, "SELECT * FROM \"\(escaped)\" LIMIT 300;", -1, &qStmt, nil) == SQLITE_OK else {
+    // MARK: - NSKeyedArchiver / Binary Plist / JSON Parser
+
+    private static func parsePlistOrJSONKeys(_ blob: Data, sourceName: String) -> [ExtractedKey] {
+        let root: Any? = (try? PropertyListSerialization.propertyList(from: blob, options: [], format: nil))
+            ?? (try? JSONSerialization.jsonObject(with: blob, options: []))
+        guard let root else { return [] }
+
+        let objects = (root as? [String: Any])?["$objects"] as? [Any]
+
+        func deref(_ value: Any?) -> Any? {
+            guard let value else { return nil }
+            if let objects, let idx = uidIndex(value) {
+                guard objects.indices.contains(idx), (objects[idx] as? String) != "$null" else { return nil }
+                return objects[idx]
+            }
+            return value
+        }
+
+        func text(_ value: Any?) -> String? {
+            switch deref(value) {
+            case let s as String:
+                return s
+            case let d as Data:
+                return d.map { String(format: "%02x", $0) }.joined()
+            case let wrapped as [String: Any]:
+                return text(wrapped["NS.string"]) ?? text(wrapped["NS.bytes"]) ?? text(wrapped["NS.data"])
+            default:
+                return nil
+            }
+        }
+
+        var dictionaries: [[String: Any]] = []
+        if let objects {
+            for case let obj as [String: Any] in objects {
+                if let names = obj["NS.keys"] as? [Any], let values = obj["NS.objects"] as? [Any] {
+                    var dict: [String: Any] = [:]
+                    for (n, v) in zip(names, values) {
+                        if let kName = text(n) { dict[kName] = v }
+                    }
+                    dictionaries.append(dict)
+                } else {
+                    dictionaries.append(obj)
+                }
+            }
+        } else {
+            func walk(_ node: Any) {
+                if let dict = node as? [String: Any] {
+                    dictionaries.append(dict)
+                    dict.values.forEach(walk)
+                } else if let list = node as? [Any] {
+                    list.forEach(walk)
+                }
+            }
+            walk(root)
+        }
+
+        var keys: [ExtractedKey] = []
+        for dict in dictionaries {
+            guard let field = dict.keys.first(where: {
+                let norm = $0.lowercased().replacingOccurrences(of: "_", with: "")
+                return norm == "encryptkey" || norm == "authkey" || norm == "bindkey"
+            }),
+            var hex = text(dict[field])?.lowercased() else {
                 continue
             }
-            defer { sqlite3_finalize(qStmt) }
+            if hex.hasPrefix("0x") { hex.removeFirst(2) }
+            hex = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isStrict32Hex(hex) else { continue }
 
-            let colCount = sqlite3_column_count(qStmt)
-            while sqlite3_step(qStmt) == SQLITE_ROW {
-                for col in 0..<colCount {
-                    let colType = sqlite3_column_type(qStmt, col)
-                    if colType == SQLITE_BLOB {
-                        if let ptr = sqlite3_column_blob(qStmt, col) {
-                            let len = Int(sqlite3_column_bytes(qStmt, col))
-                            if len > 8 {
-                                let blob = Data(bytes: ptr, count: len)
-                                if let creds = inspectPlistData(blob, sourceName: sourceName)
-                                    ?? inspectEmbeddedBplists(in: blob, sourceName: sourceName)
-                                    ?? inspectRawTextData(blob, sourceName: sourceName) {
-                                    return creds
-                                }
-                            }
-                        }
-                    } else if colType == SQLITE_TEXT {
-                        if let cStr = sqlite3_column_text(qStmt, col) {
-                            let str = String(cString: cStr)
-                            if let creds = inspectRawText(str, sourceName: sourceName) {
-                                return creds
-                            }
-                        }
-                    }
-                }
+            let name = text(dict["name"]) ?? text(dict["deviceName"]) ?? text(dict["model"])
+            let mac = text(dict["mac"]) ?? text(dict["randomMac"]) ?? text(dict["bleMac"])
+            let entry = ExtractedKey(authKeyHex: hex, deviceName: name, mac: mac, sourceFilename: sourceName)
+            if !keys.contains(where: { $0.authKeyHex == hex }) {
+                keys.append(entry)
             }
         }
-
-        return nil
+        return keys
     }
 
-    // MARK: - PropertyList / NSKeyedArchiver Decoder
-
-    private static func inspectPlistData(_ data: Data, sourceName: String) -> ExtractedCredentials? {
-        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) else {
-            return nil
-        }
-
-        // First: walk standard Dictionary/Array structure
-        var foundKey: String?
-        var foundPhoneId: String?
-        var foundModel: String?
-
-        walkPlistObject(plist, foundKey: &foundKey, foundPhoneId: &foundPhoneId, foundModel: &foundModel)
-
-        if let key = foundKey {
-            return ExtractedCredentials(
-                authKeyHex: key,
-                phoneId: foundPhoneId,
-                deviceHint: foundModel,
-                sourceFilename: sourceName
-            )
-        }
-
-        // Second: NSKeyedArchiver `$objects` array inspection (used heavily by Mi Fitness iOS!)
-        if let dict = plist as? [String: Any],
-           let objects = dict["$objects"] as? [Any] {
-            if let creds = extractFromKeyedArchiverObjects(objects, sourceName: sourceName) {
-                return creds
-            }
-        }
-
-        return nil
-    }
-
-    private static func walkPlistObject(
-        _ obj: Any,
-        foundKey: inout String?,
-        foundPhoneId: inout String?,
-        foundModel: inout String?
-    ) {
-        if let dict = obj as? [String: Any] {
-            for (k, v) in dict {
-                let lower = k.lowercased()
-                if foundKey == nil && (lower == "encryptkey" || lower == "encrypt_key" || lower == "authkey" || lower == "auth_key" || lower == "bindkey" || lower == "token") {
-                    if let hex = extract32Hex(from: v) {
-                        foundKey = hex
-                    }
-                } else if foundPhoneId == nil && (lower == "phoneid" || lower == "phone_id" || lower == "deviceid" || lower == "did") {
-                    if let s = v as? String, !s.isEmpty {
-                        foundPhoneId = s
-                    }
-                } else if foundModel == nil && (lower == "model" || lower == "name" || lower == "devicename") {
-                    if let s = v as? String, !s.isEmpty {
-                        foundModel = s
-                    }
-                }
-
-                // Recursively inspect nested values (or nested bplist Data blobs!)
-                if let nestedData = v as? Data, nestedData.count > 16 {
-                    if let nestedPlist = try? PropertyListSerialization.propertyList(from: nestedData, options: [], format: nil) {
-                        walkPlistObject(nestedPlist, foundKey: &foundKey, foundPhoneId: &foundPhoneId, foundModel: &foundModel)
-                    } else if let str = String(data: nestedData, encoding: .utf8),
-                              let rawCreds = inspectRawText(str, sourceName: "") {
-                        if foundKey == nil { foundKey = rawCreds.authKeyHex }
-                        if foundPhoneId == nil { foundPhoneId = rawCreds.phoneId }
-                    }
-                } else {
-                    walkPlistObject(v, foundKey: &foundKey, foundPhoneId: &foundPhoneId, foundModel: &foundModel)
-                }
-            }
-        } else if let arr = obj as? [Any] {
-            for item in arr {
-                walkPlistObject(item, foundKey: &foundKey, foundPhoneId: &foundPhoneId, foundModel: &foundModel)
-            }
-        }
-    }
-
-    private static func extractFromKeyedArchiverObjects(_ objects: [Any], sourceName: String) -> ExtractedCredentials? {
-        var hasEncryptKeyField = false
-        var hexCandidates: [String] = []
-        var modelHint: String?
-        var phoneIdHint: String?
-
-        for obj in objects {
-            if let str = obj as? String {
-                let lower = str.lowercased()
-                if lower.contains("encryptkey") || lower.contains("encrypt_key") || lower.contains("bindkey") || lower == "token" {
-                    hasEncryptKeyField = true
-                }
-                if lower.contains("band") || lower.contains("miwear") || lower.contains("xiaomi") {
-                    modelHint = modelHint ?? str
-                }
-                if isStrict32Hex(str) {
-                    hexCandidates.append(str.lowercased())
-                }
-                if let raw = inspectRawText(str, sourceName: sourceName) {
-                    return raw
-                }
-            } else if let dict = obj as? [String: Any] {
-                // Check NS.keys / NS.objects pair mappings inside NSKeyedArchiver NSDictionary
-                if let keys = dict["NS.keys"] as? [Any],
-                   let values = dict["NS.objects"] as? [Any],
-                   keys.count == values.count {
-                    for i in 0..<keys.count {
-                        if let kStr = resolveArchiverUID(keys[i], in: objects) as? String {
-                            let kl = kStr.lowercased()
-                            if kl == "encryptkey" || kl == "encrypt_key" || kl == "authkey" || kl == "token" || kl == "bindkey" {
-                                if let val = resolveArchiverUID(values[i], in: objects),
-                                   let hex = extract32Hex(from: val) {
-                                    return ExtractedCredentials(
-                                        authKeyHex: hex,
-                                        phoneId: phoneIdHint,
-                                        deviceHint: modelHint,
-                                        sourceFilename: sourceName
-                                    )
-                                }
-                            } else if kl == "phoneid" || kl == "phone_id" || kl == "did" {
-                                if let val = resolveArchiverUID(values[i], in: objects) as? String {
-                                    phoneIdHint = val
-                                }
-                            }
-                        }
-                    }
-                }
-                // Check direct archived ivars like `encryptKey` -> CFKeyedArchiverUID
-                for (k, v) in dict {
-                    let kl = k.lowercased()
-                    if kl.contains("encryptkey") || kl.contains("encrypt_key") || kl == "token" || kl == "authkey" {
-                        if let resolved = resolveArchiverUID(v, in: objects),
-                           let hex = extract32Hex(from: resolved) {
-                            return ExtractedCredentials(
-                                authKeyHex: hex,
-                                phoneId: phoneIdHint,
-                                deviceHint: modelHint,
-                                sourceFilename: sourceName
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // If archive explicitly references encryptKey/token and has a 32-hex candidate string
-        if hasEncryptKeyField, let firstHex = hexCandidates.first {
-            return ExtractedCredentials(
-                authKeyHex: firstHex,
-                phoneId: phoneIdHint,
-                deviceHint: modelHint,
-                sourceFilename: sourceName
-            )
-        }
-        return nil
-    }
-
-    private static func resolveArchiverUID(_ value: Any, in objects: [Any]) -> Any? {
-        // CFKeyedArchiverUID formats as `{"CF$UID": Int}` or prints `value = N`
-        if let dict = value as? [String: Any], let uid = dict["CF$UID"] as? Int, objects.indices.contains(uid) {
-            return objects[uid]
+    private static func uidIndex(_ value: Any) -> Int? {
+        if let dict = value as? [String: Any], let uid = dict["CF$UID"] as? Int {
+            return uid
         }
         let desc = String(describing: value)
-        if let match = firstRegexGroup(pattern: #"value\s*=\s*(\d+)"#, in: desc),
-           let idx = Int(match), objects.indices.contains(idx) {
-            return objects[idx]
+        guard desc.contains("CFKeyedArchiverUID"),
+              let range = desc.range(of: #"value = (\d+)"#, options: .regularExpression) else {
+            return nil
         }
-        return value
+        return Int(desc[range].dropFirst("value = ".count))
     }
 
-    // MARK: - Embedded bplist00 Scanner
-
-    private static func inspectEmbeddedBplists(in data: Data, sourceName: String) -> ExtractedCredentials? {
-        let magic = Data("bplist00".utf8)
-        var searchStart = data.startIndex
-        var attempts = 0
-        while attempts < 12,
-              let range = data.range(of: magic, options: [], in: searchStart..<data.endIndex) {
-            attempts += 1
-            let slice = data.subdata(in: range.lowerBound..<data.endIndex)
-            if let creds = inspectPlistData(slice, sourceName: sourceName) {
-                return creds
-            }
-            searchStart = range.upperBound
-        }
-        return nil
-    }
-
-    // MARK: - Raw Text / JSON / Log Scanner
-
-    private static func inspectRawTextData(_ data: Data, sourceName: String) -> ExtractedCredentials? {
+    private static func parseRawTextKeys(_ data: Data, sourceName: String) -> [ExtractedKey] {
         let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-        return inspectRawText(text, sourceName: sourceName)
-    }
-
-    private static func inspectRawText(_ text: String, sourceName: String) -> ExtractedCredentials? {
-        guard !text.isEmpty else { return nil }
-
-        let keyPatterns = [
+        guard !text.isEmpty else { return [] }
+        let patterns = [
             #""encrypt_key"\s*:\s*"([0-9a-fA-F]{32})""#,
             #""encryptKey"\s*:\s*"([0-9a-fA-F]{32})""#,
-            #""authKey"\s*:\s*"([0-9a-fA-F]{32})""#,
-            #""token"\s*:\s*"([0-9a-fA-F]{32})""#,
-            #"encryptKey[^0-9a-fA-F]{1,40}([0-9a-fA-F]{32})"#,
-            #"encrypt_key[^0-9a-fA-F]{1,40}([0-9a-fA-F]{32})"#,
-            #"auth_key[^0-9a-fA-F]{1,40}([0-9a-fA-F]{32})"#
+            #"encryptKey[^0-9a-fA-F]{1,32}([0-9a-fA-F]{32})"#
         ]
-
-        var matchedKey: String?
-        for pattern in keyPatterns {
-            if let key = firstRegexGroup(pattern: pattern, in: text) {
-                matchedKey = key.lowercased()
-                break
+        var out: [ExtractedKey] = []
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let matches = regex.matches(in: text, options: [], range: NSRange(text.startIndex..<text.endIndex, in: text))
+            for m in matches where m.numberOfRanges >= 2 {
+                if let r = Range(m.range(at: 1), in: text) {
+                    let hex = String(text[r]).lowercased()
+                    if !out.contains(where: { $0.authKeyHex == hex }) {
+                        out.append(ExtractedKey(authKeyHex: hex, deviceName: nil, mac: nil, sourceFilename: sourceName))
+                    }
+                }
             }
         }
-        guard let authKey = matchedKey else { return nil }
-
-        let phoneIdPatterns = [
-            #""phone_id"\s*:\s*"([^"]{4,64})""#,
-            #""phoneId"\s*:\s*"([^"]{4,64})""#,
-            #""device_id"\s*:\s*"([^"]{4,64})""#
-        ]
-        var matchedPhoneId: String?
-        for pattern in phoneIdPatterns {
-            if let pid = firstRegexGroup(pattern: pattern, in: text) {
-                matchedPhoneId = pid
-                break
-            }
-        }
-
-        return ExtractedCredentials(
-            authKeyHex: authKey,
-            phoneId: matchedPhoneId,
-            deviceHint: nil,
-            sourceFilename: sourceName
-        )
-    }
-
-    // MARK: - Hex Helpers
-
-    private static func extract32Hex(from value: Any) -> String? {
-        if let str = value as? String {
-            let cleaned = str.replacingOccurrences(of: "0x", with: "", options: .caseInsensitive)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if isStrict32Hex(cleaned) { return cleaned.lowercased() }
-        } else if let data = value as? Data, data.count == 16 {
-            return data.map { String(format: "%02x", $0) }.joined()
-        }
-        return nil
+        return out
     }
 
     private static func isStrict32Hex(_ s: String) -> Bool {
@@ -437,16 +304,5 @@ enum MiFitnessKeyImporter {
         return s.unicodeScalars.allSatisfy {
             ("0"..."9").contains($0) || ("a"..."f").contains($0) || ("A"..."F").contains($0)
         }
-    }
-
-    private static func firstRegexGroup(pattern: String, in text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = regex.firstMatch(in: text, options: [], range: range),
-              match.numberOfRanges >= 2,
-              let groupRange = Range(match.range(at: 1), in: text) else {
-            return nil
-        }
-        return String(text[groupRange])
     }
 }

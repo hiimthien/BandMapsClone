@@ -52,6 +52,8 @@ struct BandDeviceConfig: Codable, Equatable {
     var syncMode: BandSyncMode = .hybrid
     /// 32-character hex AuthKey (16 bytes) extracted from Mi Fitness / Xiaomi Account
     var authKeyHex: String = ""
+    /// Additional candidate AuthKeys extracted from Mi Fitness caches (auto-tried against watch HMAC)
+    var candidateAuthKeys: [String]? = nil
     /// Device / Phone ID bound during Mi Fitness pairing (required for Band 9/10 Xiaomi Protobuf)
     var phoneId: String = ""
     /// Optional saved peripheral UUID on iOS CoreBluetooth

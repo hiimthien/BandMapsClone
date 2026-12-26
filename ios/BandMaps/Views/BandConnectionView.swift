@@ -299,18 +299,16 @@ struct BandConnectionView: View {
             ) { result in
                 switch result {
                 case .success(let urls):
-                    let report = MiFitnessKeyImporter.scanWithReport(urls: urls)
-                    if let creds = report.credentials {
-                        bandManager.config.authKeyHex = creds.authKeyHex
-                        if let pid = creds.phoneId {
-                            bandManager.config.phoneId = pid
-                        }
+                    let report = MiFitnessKeyImporter.scanAll(urls: urls)
+                    if let primary = report.keys.first {
+                        bandManager.config.authKeyHex = primary.authKeyHex
+                        bandManager.config.candidateAuthKeys = report.keys.map { $0.authKeyHex }
                         bandManager.config.syncMode = .hybrid
-                        let hint = creds.deviceHint.map { " (\($0))" } ?? ""
-                        importResultMessage = "Đã lấy AuthKey\(hint) từ \(creds.sourceFilename) (đã quét \(report.scannedFileCount) tệp)!"
-                        bandManager.log(.info, "Đã nhập AuthKey tự động từ \(creds.sourceFilename).")
+                        let macText = primary.mac.map { " [\($0.suffix(5))]" } ?? ""
+                        importResultMessage = "Đã lấy \(report.keys.count) AuthKey\(macText) từ \(primary.sourceFilename) (quét \(report.scannedFileCount) tệp)!"
+                        bandManager.log(.info, "Đã nhập \(report.keys.count) AuthKey ứng viên từ Mi Fitness (\(report.diagnostics)).")
                     } else {
-                        importResultMessage = "Đã quét \(report.scannedFileCount) tệp nhưng chưa thấy encryptKey. Hãy mở vào thư mục 'MHWCahe' → chọn file 'manifest.sqlite' hoặc bấm 'Mở' ngay trên thư mục 'Mi Fitness'."
+                        importResultMessage = "Đã quét \(report.scannedFileCount) tệp (\(report.diagnostics)) nhưng chưa thấy encryptKey. Hãy bấm 'Mở' ngay trên thư mục 'Mi Fitness' hoặc 'MHWCahe'."
                     }
                 case .failure(let error):
                     importResultMessage = "Lỗi mở Tệp: \(error.localizedDescription)"

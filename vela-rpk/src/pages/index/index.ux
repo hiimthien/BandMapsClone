@@ -1,6 +1,6 @@
 <template>
   <div class="root" style="background-color: {{ bgColor }}">
-    <!-- Top Header: Clock & Speed Limit Sign -->
+    <!-- Top Header safely inset below rounded pill corners -->
     <div class="header">
       <text class="clock">{{ clockText }}</text>
       <div class="limit-sign" if="{{ speedLimit > 0 }}">
@@ -8,31 +8,54 @@
       </div>
     </div>
 
-    <!-- Turn Arrow + Next-Next Turn Badge + Distance + Road Name -->
+    <!-- Turn Arrow (Native PNG Image) + Next-Next Turn Badge + Distance + Road -->
     <div class="maneuver-block" onclick="toggleDemoMode">
       <div class="arrow-row">
-        <canvas id="arrowCanvas" class="arrow-canvas"></canvas>
+        <image class="arrow-img" src="{{ arrowSrc }}"></image>
         <div class="next-pill" if="{{ isActive && nextDir }}">
           <text class="next-label">SAU ĐÓ</text>
-          <canvas id="nextArrowCanvas" class="next-arrow-canvas"></canvas>
+          <image class="next-arrow-img" src="{{ nextArrowSrc }}"></image>
         </div>
       </div>
       <text class="dist-text">{{ distanceLabel }}</text>
       <text class="road-text">{{ roadName }}</text>
     </div>
 
-    <!-- Live Vector Mini-Map Canvas (tap to toggle Sunlight High-Contrast Mode on wrist) -->
-    <div class="map-box" style="border-color: {{ accentColor }}" onclick="toggleSunlightMode">
-      <canvas id="mapCanvas" class="map-canvas"></canvas>
-    </div>
+    <!-- Native Vela Mini-Map (<stack> + rotated <div> route segments, zero <canvas>) -->
+    <stack class="map-box" style="background-color: {{ mapBgColor }}; border-color: {{ accentColor }}" onclick="toggleDemoMode">
+      <!-- Subtle dark road grid -->
+      <div class="grid-v" style="left: 48px;"></div>
+      <div class="grid-v" style="left: 96px;"></div>
+      <div class="grid-v" style="left: 144px;"></div>
+      <div class="grid-h" style="top: 46px;"></div>
+      <div class="grid-h" style="top: 92px;"></div>
+      <div class="grid-h" style="top: 138px;"></div>
+
+      <!-- Dynamic route polyline segments -->
+      <div
+        for="{{ seg in routeSegments }}"
+        class="route-seg"
+        style="left: {{ seg.x }}px; top: {{ seg.y }}px; width: {{ seg.len }}px; background-color: {{ accentColor }}; transform: rotate({{ seg.deg }}deg);">
+      </div>
+
+      <!-- Next turn yellow beacon dot -->
+      <div
+        if="{{ hasTurnDot }}"
+        class="turn-dot"
+        style="left: {{ turnDotX }}px; top: {{ turnDotY }}px;">
+      </div>
+
+      <!-- User heading-up chevron icon -->
+      <image class="user-chevron" src="/common/icons/chevron.png"></image>
+    </stack>
 
     <!-- Route Completion Progress Bar -->
     <div class="progress-track" if="{{ isActive }}">
       <div class="progress-fill" style="width: {{ progressPx }}px; background-color: {{ accentColor }}"></div>
     </div>
 
-    <!-- Bottom Telemetry: Current Speed & ETA -->
-    <div class="footer">
+    <!-- Bottom Telemetry safely inset above bottom rounded pill corners -->
+    <div class="footer" onclick="toggleSunlightMode">
       <div class="speed-group">
         <text class="speed-val" style="color: {{ speedColor }}">{{ currentSpeed }}</text>
         <text class="speed-unit">km/h</text>
@@ -49,11 +72,12 @@
 import interconnect from '@system.interconnect'
 import vibrator from '@system.vibrator'
 import brightness from '@system.brightness'
-import { drawTurnArrow, drawMiniMap } from '../../common/renderer'
+
+const VALID_DIRS = ['S', 'L', 'R', 'SL', 'SR', 'HL', 'HR', 'U', 'RB', 'M', 'F']
 
 export default {
   private: {
-    clockText: '19:40',
+    clockText: '21:25',
     isActive: false,
     dir: 'S',
     nextDir: '',
@@ -62,21 +86,34 @@ export default {
     distanceMeters: 0,
     remainingMeters: 0,
     etaMinutes: 0,
-    roadName: 'Đang chờ iPhone...',
+    roadName: 'Chạm bản đồ: Demo',
     currentSpeed: 0,
     speedLimit: 50,
     alertLevel: 0,
-    pts: [],
-    turnPt: null,
+    routeSegments: [],
+    hasTurnDot: false,
+    turnDotX: 90,
+    turnDotY: 90,
     demoRunning: false
   },
 
   computed: {
+    arrowSrc() {
+      const code = VALID_DIRS.indexOf(this.dir) >= 0 ? this.dir : 'S'
+      return `/common/icons/arrow_${code}.png`
+    },
+    nextArrowSrc() {
+      const code = VALID_DIRS.indexOf(this.nextDir) >= 0 ? this.nextDir : 'S'
+      return `/common/icons/arrow_${code}.png`
+    },
     bgColor() {
-      if (this.alertLevel === 3) return '#6B060B' // Overspeed Red Flash
+      if (this.alertLevel === 3) return '#6B060B'
       if (this.alertLevel === 2) return this.sunlightMode ? '#004D2D' : '#003826'
       if (this.alertLevel === 1) return this.sunlightMode ? '#522C00' : '#3D2400'
       return this.sunlightMode ? '#0B1018' : '#000000'
+    },
+    mapBgColor() {
+      return this.sunlightMode ? '#182233' : '#0D121B'
     },
     accentColor() {
       if (this.alertLevel === 3) return '#FF3B30'
@@ -88,8 +125,8 @@ export default {
       return this.alertLevel === 3 ? '#FF453A' : '#FFFFFF'
     },
     progressPx() {
-      const clamped = Math.max(4, Math.min(100, this.progressPercent || 0))
-      return Math.round((clamped / 100) * 156)
+      const clamped = Math.max(6, Math.min(100, this.progressPercent || 0))
+      return Math.round((clamped / 100) * 144)
     },
     distanceLabel() {
       if (!this.isActive) return 'BandMaps'
@@ -105,6 +142,8 @@ export default {
   onInit() {
     this.updateClock()
     this.clockTimer = setInterval(() => this.updateClock(), 15000)
+    // Show a clean initial sample route line so the mini-map looks alive immediately
+    this.buildSegments([[106, 210], [106, 130], [106, 70]], null)
     this.setupInterconnect()
   },
 
@@ -112,7 +151,6 @@ export default {
     try {
       brightness.setKeepScreenOn({ keepScreenOn: true })
     } catch (e) {}
-    this.redrawCanvases()
   },
 
   onDestroy() {
@@ -127,17 +165,23 @@ export default {
     try {
       this.conn = interconnect.instance()
       this.conn.onmessage = (event) => {
-        const raw = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
-        this.applyPayload(raw)
+        try {
+          const raw = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
+          this.applyPayload(raw)
+        } catch (parseErr) {}
       }
       this.conn.onopen = () => {
-        this.roadName = 'Đã kết nối iPhone'
+        if (!this.isActive) {
+          this.roadName = 'Đã nối iPhone • Chạm Demo'
+        }
       }
       this.conn.onclose = () => {
-        this.roadName = 'Mất kết nối BLE'
+        if (!this.isActive) {
+          this.roadName = 'Chờ kết nối iPhone'
+        }
       }
     } catch (err) {
-      this.roadName = 'Chạm mũi tên: Demo'
+      this.roadName = 'Chạm bản đồ: Demo'
     }
   },
 
@@ -157,18 +201,56 @@ export default {
     this.currentSpeed = p.spd || 0
     this.speedLimit = p.lim || 0
     this.alertLevel = p.alrt || 0
-    this.pts = Array.isArray(p.pts) ? p.pts : []
-    this.turnPt = Array.isArray(p.turnPt) ? p.turnPt : null
+
+    this.buildSegments(p.pts, p.turnPt)
 
     if (p.vib > 0) {
       this.triggerHaptic(p.vib)
     }
-    this.redrawCanvases()
+  },
+
+  buildSegments(pts, turnPt) {
+    const mapW = 192
+    const mapH = 184
+    const sx = mapW / 212
+    const sy = mapH / 230
+    const segs = []
+
+    if (Array.isArray(pts) && pts.length >= 2) {
+      for (let i = 0; i < pts.length - 1; i++) {
+        const x1 = pts[i][0] * sx
+        const y1 = pts[i][1] * sy
+        const x2 = pts[i + 1][0] * sx
+        const y2 = pts[i + 1][1] * sy
+        const dx = x2 - x1
+        const dy = y2 - y1
+        const len = Math.sqrt(dx * dx + dy * dy)
+        if (len < 2) continue
+        const deg = Math.round(Math.atan2(dy, dx) * 180 / Math.PI)
+        // Vela CSS transform rotates around element center: place midpoint at ((x1+x2)/2, (y1+y2)/2)
+        const midX = (x1 + x2) / 2
+        const midY = (y1 + y2) / 2
+        segs.push({
+          x: Math.round(midX - len / 2),
+          y: Math.round(midY - 4),
+          len: Math.round(len + 6),
+          deg: deg
+        })
+      }
+    }
+    this.routeSegments = segs
+
+    if (Array.isArray(turnPt) && turnPt.length === 2) {
+      this.hasTurnDot = true
+      this.turnDotX = Math.round(turnPt[0] * sx - 7)
+      this.turnDotY = Math.round(turnPt[1] * sy - 7)
+    } else {
+      this.hasTurnDot = false
+    }
   },
 
   toggleSunlightMode() {
     this.sunlightMode = !this.sunlightMode
-    this.redrawCanvases()
   },
 
   triggerHaptic(pattern) {
@@ -184,48 +266,33 @@ export default {
     } catch (e) {}
   },
 
-  redrawCanvases() {
-    const arrowEl = this.$element('arrowCanvas')
-    if (arrowEl) {
-      const ctx = arrowEl.getContext('2d')
-      drawTurnArrow(ctx, this.dir, this.accentColor, 66)
-    }
-    const nextArrowEl = this.$element('nextArrowCanvas')
-    if (nextArrowEl && this.nextDir) {
-      const nctx = nextArrowEl.getContext('2d')
-      drawTurnArrow(nctx, this.nextDir, '#FFD60A', 26)
-    }
-    const mapEl = this.$element('mapCanvas')
-    if (mapEl) {
-      const ctx = mapEl.getContext('2d')
-      drawMiniMap(ctx, 192, 192, this.pts, this.turnPt, this.accentColor, this.sunlightMode)
-    }
-  },
-
   toggleDemoMode() {
     if (this.demoRunning) {
       clearInterval(this.demoTimer)
       this.demoRunning = false
+      this.isActive = false
+      this.alertLevel = 0
+      this.roadName = 'Đã tắt Demo'
       return
     }
     this.demoRunning = true
     const frames = [
       {
         act: 1, dir: 'R', ndir: 'L', prg: 25, sun: 0,
-        dist: 140, rem: 1800, eta: 6, road: 'Đ. Lê Lợi',
+        dist: 160, rem: 1800, eta: 6, road: 'Đường Số 1',
         spd: 42, lim: 50, alrt: 0, vib: 0,
-        pts: [[106, 215], [106, 150], [106, 95], [150, 75], [190, 55]],
+        pts: [[106, 215], [106, 150], [106, 95], [150, 75], [192, 55]],
         turnPt: [106, 95]
       },
       {
-        act: 1, dir: 'R', ndir: 'L', prg: 52, sun: 0,
+        act: 1, dir: 'R', ndir: 'L', prg: 56, sun: 0,
         dist: 70, rem: 1200, eta: 4, road: 'Đ. Lê Lợi',
-        spd: 46, lim: 50, alrt: 1, vib: 1,
+        spd: 48, lim: 50, alrt: 1, vib: 1,
         pts: [[106, 215], [106, 170], [106, 120], [155, 98], [195, 80]],
         turnPt: [106, 120]
       },
       {
-        act: 1, dir: 'L', ndir: '', prg: 84, sun: 1,
+        act: 1, dir: 'L', ndir: '', prg: 84, sun: 0,
         dist: 35, rem: 420, eta: 2, road: 'Đ. Nguyễn Huệ',
         spd: 58, lim: 50, alrt: 3, vib: 3,
         pts: [[106, 215], [106, 165], [106, 130], [60, 105], [22, 82]],
@@ -237,7 +304,7 @@ export default {
     this.demoTimer = setInterval(() => {
       step = (step + 1) % frames.length
       this.applyPayload(frames[step])
-    }, 2500)
+    }, 2400)
   },
 
   updateClock() {
@@ -256,13 +323,13 @@ export default {
   flex-direction: column;
   align-items: center;
   justify-content: space-between;
-  padding-top: 22px;
-  padding-bottom: 22px;
+  padding-top: 46px;
+  padding-bottom: 42px;
 }
 
 .header {
-  width: 176px;
-  height: 40px;
+  width: 136px;
+  height: 36px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
@@ -275,9 +342,9 @@ export default {
 }
 
 .limit-sign {
-  width: 38px;
-  height: 38px;
-  border-radius: 19px;
+  width: 36px;
+  height: 36px;
+  border-radius: 18px;
   background-color: #FFFFFF;
   border-width: 4px;
   border-color: #FF3B30;
@@ -286,7 +353,7 @@ export default {
 }
 
 .limit-text {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: bold;
   color: #000000;
 }
@@ -303,9 +370,9 @@ export default {
   justify-content: center;
 }
 
-.arrow-canvas {
-  width: 66px;
-  height: 66px;
+.arrow-img {
+  width: 56px;
+  height: 56px;
 }
 
 .next-pill {
@@ -313,11 +380,11 @@ export default {
   align-items: center;
   padding-left: 6px;
   padding-right: 6px;
-  padding-top: 4px;
-  padding-bottom: 4px;
-  margin-left: 6px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  margin-left: 8px;
   border-radius: 8px;
-  background-color: rgba(255, 255, 255, 0.14);
+  background-color: rgba(255, 255, 255, 0.16);
 }
 
 .next-label {
@@ -326,20 +393,20 @@ export default {
   color: #D1D5DB;
 }
 
-.next-arrow-canvas {
-  width: 26px;
-  height: 26px;
+.next-arrow-img {
+  width: 22px;
+  height: 22px;
 }
 
 .dist-text {
-  font-size: 30px;
+  font-size: 28px;
   font-weight: bold;
   color: #FFFFFF;
   lines: 1;
 }
 
 .road-text {
-  font-size: 14px;
+  font-size: 13px;
   color: #E5E7EB;
   lines: 1;
   text-overflow: ellipsis;
@@ -348,20 +415,54 @@ export default {
 
 .map-box {
   width: 192px;
-  height: 192px;
+  height: 184px;
   border-radius: 22px;
   border-width: 2px;
   overflow: hidden;
-  background-color: #0D121B;
 }
 
-.map-canvas {
+.grid-v {
+  position: absolute;
+  top: 0px;
+  width: 1px;
+  height: 184px;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.grid-h {
+  position: absolute;
+  left: 0px;
   width: 192px;
-  height: 192px;
+  height: 1px;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.route-seg {
+  position: absolute;
+  height: 8px;
+  border-radius: 4px;
+}
+
+.turn-dot {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border-radius: 7px;
+  background-color: #FFD60A;
+  border-width: 2px;
+  border-color: #000000;
+}
+
+.user-chevron {
+  position: absolute;
+  left: 82px;
+  top: 118px;
+  width: 28px;
+  height: 28px;
 }
 
 .progress-track {
-  width: 156px;
+  width: 144px;
   height: 5px;
   border-radius: 3px;
   background-color: rgba(255, 255, 255, 0.18);
@@ -374,8 +475,8 @@ export default {
 }
 
 .footer {
-  width: 176px;
-  height: 44px;
+  width: 136px;
+  height: 40px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
@@ -387,15 +488,15 @@ export default {
 }
 
 .speed-val {
-  font-size: 27px;
+  font-size: 24px;
   font-weight: bold;
 }
 
 .speed-unit {
-  font-size: 11px;
+  font-size: 10px;
   color: #9CA3AF;
   margin-left: 3px;
-  margin-bottom: 4px;
+  margin-bottom: 3px;
 }
 
 .eta-group {
@@ -404,13 +505,13 @@ export default {
 }
 
 .eta-val {
-  font-size: 16px;
+  font-size: 15px;
   font-weight: bold;
   color: #30D158;
 }
 
 .rem-val {
-  font-size: 12px;
+  font-size: 11px;
   color: #9CA3AF;
 }
 </style>

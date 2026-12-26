@@ -213,6 +213,9 @@ export default {
     this.touchStartY = 0
     this.lastPopupAlertKey = ''
     this.keepAwake(true)
+    // Clean up any legacy .jpg files from earlier versions
+    try { file.delete({ uri: 'internal://files/live_map_0.jpg' }) } catch (e) {}
+    try { file.delete({ uri: 'internal://files/live_map_1.jpg' }) } catch (e) {}
     this.updateClock()
     this.clockTimer = setInterval(() => {
       this.updateClock()
@@ -377,8 +380,8 @@ export default {
       try {
         const bytes = decodeBase64ToUint8Array(fullB64)
         const nextSlot = this.liveSlot === 0 ? 1 : 0
-        const targetUri = `internal://files/live_map_${nextSlot}.jpg`
-        const oldUri = `internal://files/live_map_${this.liveSlot}.jpg`
+        const targetUri = `internal://files/live_map_${nextSlot}.png`
+        const oldUri = `internal://files/live_map_${this.liveSlot}.png`
         file.writeArrayBuffer({
           uri: targetUri,
           buffer: bytes,

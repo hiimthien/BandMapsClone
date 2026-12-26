@@ -375,7 +375,7 @@ final class MiBandManager: NSObject, ObservableObject {
         // Encode Base64 & slice off the MainActor so iPhone 12 Pro UI stays locked at 60fps
         Task.detached(priority: .utility) { [weak self] in
             let b64 = jpegData.base64EncodedString()
-            let chunkLen = 680
+            let chunkLen = 840
             var slices: [String] = []
             slices.reserveCapacity((b64.count / chunkLen) + 1)
             var idx = b64.startIndex

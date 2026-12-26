@@ -12,7 +12,8 @@ struct MiniMapRenderer {
     }
 
     /// Renders a real live Apple Maps Dark Mode at EXACT native Mi Band 10 resolution (212x520 @ 1x)
-    /// so Vela LVGL blits 1:1 with zero stride mismatch! Compact quality 0.28 keeps size ~5-6KB (~0.8s over BLE).
+    /// as a compact, color-quantized 32-bit RGBA PNG (`colorType = 6`) so Mi Band 10's Vela LVGL PNG decoder
+    /// renders 100% natively with ZERO JPEG RGB565/ARGB8888 50%-split glitch!
     static func renderLiveAppleMapJPEG(
         polyline: MKPolyline?,
         userLocation: CLLocationCoordinate2D,
@@ -29,7 +30,7 @@ struct MiniMapRenderer {
         options.traitCollection = UITraitCollection(userInterfaceStyle: .dark)
         options.mapType = .standard
         options.showsBuildings = false
-        options.pointOfInterestFilter = .includingAll
+        options.pointOfInterestFilter = .excludingAll
 
         // Shift center ahead along heading + any user watch-swipe pan offset (heading-relative!)
         let forwardMeters = (zoomMeters * 0.28) + panForwardMeters
@@ -125,7 +126,57 @@ struct MiniMapRenderer {
             arrow.fill()
         }
 
-        return composed.jpegData(compressionQuality: 0.28)
+        // Quantize RGB to 16-level bands inside a guaranteed 32-bit RGBA PNG (`colorType = 6`, ~6-10KB!)
+        // so Vela LVGL decodes 4-byte ARGB8888 pixels cleanly with zero red/blue half-screen corruption.
+        return encodeCompactRGBA32PNG(from: composed) ?? composed.pngData()
+    }
+
+    private static func encodeCompactRGBA32PNG(from image: UIImage) -> Data? {
+        guard let cgImage = image.cgImage else { return nil }
+        let width = cgImage.width
+        let height = cgImage.height
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 255, count: height * bytesPerRow)
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        let outCG: CGImage? = pixels.withUnsafeMutableBytes { rawBuf in
+            guard let baseAddress = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                      data: baseAddress,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: colorSpace,
+                      bitmapInfo: bitmapInfo
+                  ) else {
+                return nil
+            }
+
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            var i = 0
+            let total = bytes.count
+            while i + 3 < total {
+                bytes[i] = bytes[i] & 0xF0
+                bytes[i + 1] = bytes[i + 1] & 0xF0
+                bytes[i + 2] = bytes[i + 2] & 0xF0
+                bytes[i + 3] = 255
+                i += 4
+            }
+            // Set hidden corner pixel (0,0) alpha=254 so iOS pngData() is guaranteed to emit 32-bit RGBA (colorType=6)
+            if total >= 4 {
+                bytes[3] = 254
+            }
+
+            return ctx.makeImage()
+        }
+
+        guard let finalCG = outCG else { return nil }
+        return UIImage(cgImage: finalCG, scale: 1.0, orientation: .up).pngData()
     }
 
     /// Renders a rich 480x420 PNG Turn Notification Card (live Apple Maps backdrop + centered big maneuver arrow + distance + road + VN speed sign)

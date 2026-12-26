@@ -33,6 +33,7 @@ final class MiBandManager: NSObject, ObservableObject {
     @Published var connectionState: BandConnectionState = .disconnected
     @Published var discoveredDevices: [DiscoveredBandPeripheral] = []
     @Published var latestPayload: BandNavigationPayload = .idle
+    @Published var liveMapSnapshotImage: UIImage?
     @Published var packetsSentCount: Int = 0
     @Published var lastSyncTimestamp: Date?
     @Published var logs: [BLELogEntry] = []
@@ -46,6 +47,8 @@ final class MiBandManager: NSObject, ObservableObject {
     private var rxBuffer: [UInt8] = []
     private var writeQueue: [(Data, CBCharacteristic)] = []
     private var sessionOpened = false
+    private var liveMapImageId: Int = 0
+    private var lastLiveMapPushDate: Date = .distantPast
 
     private var sequenceNumber: Int = 0
     private var lastBlePushDate: Date = .distantPast
@@ -278,6 +281,43 @@ final class MiBandManager: NSObject, ObservableObject {
             delaySeconds: delaySeconds
         )
         log(.tx, "Đã hẹn gửi thông báo test sau \(Int(delaySeconds)) giây — hãy khóa màn hình iPhone ngay!")
+    }
+
+    /// Streams a real 212x520 Apple Maps JPEG snapshot to Mi Band 10 `com.bandmaps.vela` in Base64 JSON chunks
+    func pushLiveMapSnapshotIfDue(_ jpegData: Data, force: Bool = false) {
+        liveMapSnapshotImage = UIImage(data: jpegData)
+
+        guard bleProtocol.isAuthenticated,
+              let fp = bleProtocol.targetAppFingerprint else {
+            return
+        }
+        let now = Date()
+        guard force || now.timeIntervalSince(lastLiveMapPushDate) >= 4.5 else { return }
+        lastLiveMapPushDate = now
+
+        let b64 = jpegData.base64EncodedString()
+        let chunkLen = 1100
+        var slices: [String] = []
+        var idx = b64.startIndex
+        while idx < b64.endIndex {
+            let end = b64.index(idx, offsetBy: chunkLen, limitedBy: b64.endIndex) ?? b64.endIndex
+            slices.append(String(b64[idx..<end]))
+            idx = end
+        }
+
+        liveMapImageId += 1
+        let imageId = liveMapImageId
+        let total = slices.count
+        for (i, slice) in slices.enumerated() {
+            let chunkJSON = "{\"img\":1,\"id\":\(imageId),\"i\":\(i),\"n\":\(total),\"d\":\"\(slice)\"}"
+            let cmd = bleProtocol.buildSendRawPhoneMessageCommand(
+                packageName: config.velaPackageName,
+                fingerprint: fp,
+                content: Data(chunkJSON.utf8)
+            )
+            sendCommand(cmd, encrypted: true)
+        }
+        log(.tx, "→ Đã gửi ảnh Apple Maps thật (\(jpegData.count / 1024)KB, \(total) mảnh) lên Mi Band 10!")
     }
 
     // MARK: - BLE V2/V3 Frame Queue & Encrypted Transmission

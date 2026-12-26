@@ -1,9 +1,11 @@
 import SwiftUI
+import UIKit
 
 /// Pixel-faithful Full-Map 212x520 preview of Xiaomi Smart Band 10 AMOLED pill.
 /// Full-bleed live vector map covers the entire 212x520 pill with compact floating top & bottom HUD pills.
 struct BandPreviewCapsuleView: View {
     let payload: BandNavigationPayload
+    var liveMapImage: UIImage? = nil
     var scale: CGFloat = 0.62
 
     private let baseWidth: CGFloat = 212
@@ -60,7 +62,13 @@ struct BandPreviewCapsuleView: View {
 
             // Active Full-Screen 212x520 AMOLED Map + Floating HUD Overlay
             ZStack {
-                // Layer 1: Full-Bleed Edge-to-Edge Live Vector Map
+                // Layer 1: Full-Bleed Edge-to-Edge Live Apple Maps Snapshot (or zoomed-out vector fallback)
+                if let snapshotImg = liveMapImage {
+                    Image(uiImage: snapshotImg)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: baseWidth, height: baseHeight)
+                } else {
                 Canvas { context, size in
                     let mapBg = isSunlightMode
                         ? Color(red: 0.10, green: 0.15, blue: 0.22)
@@ -145,6 +153,7 @@ struct BandPreviewCapsuleView: View {
                     chevron.closeSubpath()
                     context.fill(chevron, with: .color(Color.white))
                     context.stroke(chevron, with: .color(Color.blue), lineWidth: 2.5)
+                }
                 }
 
                 // Layer 2: Compact Floating Top & Bottom HUD Pills

@@ -436,6 +436,11 @@ final class XiaomiBLEProtocol {
     /// 20/8: SEND_PHONE_MESSAGE — delivers JSON `BandNavigationPayload` directly to `interconnect.onmessage` in `.rpk`!
     func buildSendPhoneMessageCommand(packageName: String, fingerprint: Data, payload: BandNavigationPayload) throws -> Data {
         let jsonData = try JSONEncoder().encode(payload)
+        return buildSendRawPhoneMessageCommand(packageName: packageName, fingerprint: fingerprint, content: jsonData)
+    }
+
+    /// 20/8: SEND_PHONE_MESSAGE — delivers raw UTF-8 JSON bytes (e.g. live Apple Maps JPEG chunks) to `.rpk`
+    func buildSendRawPhoneMessageCommand(packageName: String, fingerprint: Data, content: Data) -> Data {
         var cmd = ProtobufWriter()
         cmd.writeVarint(fieldNumber: 1, value: 20) // THIRDPARTY_APP
         cmd.writeVarint(fieldNumber: 2, value: 8)  // SEND_PHONE_MESSAGE
@@ -445,7 +450,7 @@ final class XiaomiBLEProtocol {
                     basic.writeString(fieldNumber: 1, string: packageName)
                     basic.writeBytes(fieldNumber: 2, bytes: fingerprint)
                 }
-                msg.writeBytes(fieldNumber: 2, bytes: jsonData)
+                msg.writeBytes(fieldNumber: 2, bytes: content)
             }
         }
         return cmd.data

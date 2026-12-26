@@ -1,13 +1,13 @@
 <template>
   <div class="page">
-    <!-- Full-Screen 212x520 Edge-to-Edge Map + Floating Top/Bottom HUD Overlay -->
+    <!-- Full-Screen 212x520 Real Apple Maps (streamed from iPhone) OR Zoomed-Out Neighborhood Map -->
     <stack class="full-stack" onclick="toggleDemoMode">
-      <!-- Layer 1: Full-bleed 212x520 GPS Map Background -->
-      <image class="full-map-img" src="{{ mapSrc }}"></image>
+      <!-- Layer 1: Full-bleed 212x520 Map Image (live Apple Maps JPEG when synced, else zoomed-out map) -->
+      <image class="full-map-img" src="{{ activeMapSrc }}"></image>
 
-      <!-- Layer 2: Compact Translucent HUD Pills (leaves center ~300px pure map!) -->
+      <!-- Layer 2: Slim Floating Top & Bottom HUD Pills (leaves >75% pure map!) -->
       <div class="hud-layer">
-        <!-- Top Floating Navigation Pill -->
+        <!-- Compact Top Navigation Pill -->
         <div class="top-hud" style="background-color: {{ topHudBg }}; border-color: {{ accentColor }}">
           <div class="top-row">
             <text class="clock">{{ clockText }}</text>
@@ -25,7 +25,7 @@
           </div>
         </div>
 
-        <!-- Bottom Floating Speed + ETA Pill -->
+        <!-- Compact Bottom Speed + ETA Pill -->
         <div class="bottom-hud" style="background-color: {{ bottomHudBg }}; border-color: {{ accentColor }}">
           <div class="speed-group">
             <text class="speed-val" style="color: {{ speedColor }}">{{ currentSpeed }}</text>
@@ -35,7 +35,7 @@
             <text class="eta-val">{{ etaMinutes }}p</text>
             <text class="rem-val">{{ remainingLabel }}</text>
           </div>
-          <text class="demo-hint" if="{{ !isActive }}">CHẠM DEMO</text>
+          <text class="demo-hint" if="{{ !isActive }}">DEMO</text>
         </div>
       </div>
     </stack>
@@ -45,22 +45,46 @@
 <script>
 import interconnect from '@system.interconnect'
 import vibrator from '@system.vibrator'
+import file from '@system.file'
 
 const VALID_DIRS = ['S', 'L', 'R', 'SL', 'SR', 'HL', 'HR', 'U', 'RB', 'M', 'F']
+const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+function decodeBase64ToUint8Array(b64) {
+  const clean = b64.replace(/[^A-Za-z0-9+/=]/g, '')
+  const len = clean.length
+  let pad = 0
+  if (clean.endsWith('==')) pad = 2
+  else if (clean.endsWith('=')) pad = 1
+  const out = new Uint8Array(((len * 3) >> 2) - pad)
+  let o = 0
+  for (let i = 0; i < len; i += 4) {
+    const a = B64_CHARS.indexOf(clean[i])
+    const b = B64_CHARS.indexOf(clean[i + 1])
+    const c = B64_CHARS.indexOf(clean[i + 2])
+    const d = B64_CHARS.indexOf(clean[i + 3])
+    const n = (a << 18) | (b << 12) | ((c & 63) << 6) | (d & 63)
+    if (o < out.length) out[o++] = (n >> 16) & 255
+    if (o < out.length) out[o++] = (n >> 8) & 255
+    if (o < out.length) out[o++] = n & 255
+  }
+  return out
+}
 
 export default {
   private: {
-    clockText: '22:40',
+    clockText: '22:45',
     isActive: false,
     dir: 'S',
-    nextDir: '',
     distanceMeters: 0,
     remainingMeters: 0,
     etaMinutes: 0,
-    roadName: 'BandMaps Full',
+    roadName: 'BandMaps',
     currentSpeed: 0,
     speedLimit: 50,
     alertLevel: 0,
+    liveMapUri: '',
+    liveSlot: 0,
     demoRunning: false
   },
 
@@ -71,24 +95,25 @@ export default {
     arrowSrc() {
       return `/common/icons/arrow_${this.safeDir}.png`
     },
-    mapSrc() {
+    activeMapSrc() {
+      if (this.liveMapUri) return this.liveMapUri
       return `/common/maps/map_${this.safeDir}.png`
     },
     topHudBg() {
       if (this.alertLevel === 3) return 'rgba(130, 12, 18, 0.90)'
       if (this.alertLevel === 2) return 'rgba(0, 68, 44, 0.88)'
       if (this.alertLevel === 1) return 'rgba(92, 52, 0, 0.88)'
-      return 'rgba(10, 16, 28, 0.84)'
+      return 'rgba(12, 18, 30, 0.82)'
     },
     bottomHudBg() {
       if (this.alertLevel === 3) return 'rgba(130, 12, 18, 0.90)'
-      return 'rgba(10, 16, 28, 0.86)'
+      return 'rgba(12, 18, 30, 0.84)'
     },
     accentColor() {
       if (this.alertLevel === 3) return '#FF3B30'
       if (this.alertLevel === 2) return '#30D158'
       if (this.alertLevel === 1) return '#FF9F0A'
-      return '#00E5FF'
+      return '#24B2FF'
     },
     speedColor() {
       return this.alertLevel === 3 ? '#FF453A' : '#FFFFFF'
@@ -105,6 +130,10 @@ export default {
   },
 
   onInit() {
+    this.imgChunks = null
+    this.imgId = -1
+    this.imgTotal = 0
+    this.imgReceived = 0
     this.updateClock()
     this.clockTimer = setInterval(() => this.updateClock(), 15000)
     this.setupInterconnect()
@@ -121,27 +150,57 @@ export default {
       this.conn.onmessage = (event) => {
         try {
           const raw = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
-          this.applyPayload(raw)
+          if (raw && raw.img === 1) {
+            this.handleLiveMapChunk(raw)
+          } else {
+            this.applyPayload(raw)
+          }
         } catch (parseErr) {}
       }
       this.conn.onopen = () => {
-        if (!this.isActive) {
-          this.roadName = 'Đã nối iPhone'
-        }
-      }
-      this.conn.onclose = () => {
-        if (!this.isActive) {
-          this.roadName = 'BandMaps Full'
-        }
+        if (!this.isActive) this.roadName = 'Đã nối iPhone'
       }
     } catch (err) {}
+  },
+
+  handleLiveMapChunk(pkt) {
+    // Reassemble real Apple Maps JPEG snapshot streamed from iPhone: {img:1, id, i, n, d}
+    if (pkt.id !== this.imgId) {
+      this.imgId = pkt.id
+      this.imgTotal = pkt.n
+      this.imgReceived = 0
+      this.imgChunks = new Array(pkt.n)
+    }
+    if (!this.imgChunks || pkt.i < 0 || pkt.i >= this.imgTotal) return
+    if (!this.imgChunks[pkt.i]) {
+      this.imgChunks[pkt.i] = pkt.d
+      this.imgReceived++
+    }
+    if (this.imgReceived === this.imgTotal) {
+      const fullB64 = this.imgChunks.join('')
+      this.imgChunks = null
+      try {
+        const bytes = decodeBase64ToUint8Array(fullB64)
+        const nextSlot = this.liveSlot === 0 ? 1 : 0
+        const targetUri = `internal://files/live_map_${nextSlot}.jpg`
+        const oldUri = `internal://files/live_map_${this.liveSlot}.jpg`
+        file.writeArrayBuffer({
+          uri: targetUri,
+          buffer: bytes,
+          success: () => {
+            this.liveSlot = nextSlot
+            this.liveMapUri = targetUri
+            try { file.delete({ uri: oldUri }) } catch (e) {}
+          }
+        })
+      } catch (e) {}
+    }
   },
 
   applyPayload(p) {
     if (!p) return
     this.isActive = p.act === 1
     this.dir = p.dir || 'S'
-    this.nextDir = p.ndir || ''
     this.distanceMeters = p.dist || 0
     this.remainingMeters = p.rem || 0
     this.etaMinutes = p.eta || 0
@@ -149,10 +208,7 @@ export default {
     this.currentSpeed = p.spd || 0
     this.speedLimit = p.lim || 0
     this.alertLevel = p.alrt || 0
-
-    if (p.vib > 0) {
-      this.triggerHaptic(p.vib)
-    }
+    if (p.vib > 0) this.triggerHaptic(p.vib)
   },
 
   triggerHaptic(pattern) {
@@ -168,14 +224,16 @@ export default {
       this.isActive = false
       this.alertLevel = 0
       this.dir = 'S'
-      this.roadName = 'BandMaps Full'
+      this.liveMapUri = ''
+      this.roadName = 'BandMaps'
       return
     }
     this.demoRunning = true
+    this.liveMapUri = ''
     const frames = [
-      { act: 1, dir: 'R', ndir: 'L', dist: 160, rem: 1800, eta: 6, road: 'Đường Số 1', spd: 42, lim: 50, alrt: 0, vib: 0 },
-      { act: 1, dir: 'SR', ndir: 'L', dist: 85, rem: 1200, eta: 4, road: 'Đ. Lê Lợi', spd: 48, lim: 50, alrt: 1, vib: 1 },
-      { act: 1, dir: 'L', ndir: '', dist: 30, rem: 420, eta: 2, road: 'Đ. Nguyễn Huệ', spd: 58, lim: 50, alrt: 3, vib: 3 }
+      { act: 1, dir: 'R', dist: 160, rem: 1800, eta: 6, road: 'Đường Số 1', spd: 42, lim: 50, alrt: 0, vib: 0 },
+      { act: 1, dir: 'SR', dist: 85, rem: 1200, eta: 4, road: 'Đ. Lê Lợi', spd: 48, lim: 50, alrt: 1, vib: 1 },
+      { act: 1, dir: 'L', dist: 30, rem: 420, eta: 2, road: 'Đ. Nguyễn Huệ', spd: 58, lim: 50, alrt: 3, vib: 3 }
     ]
     let step = 0
     this.applyPayload(frames[0])
@@ -198,7 +256,7 @@ export default {
 .page {
   width: 212px;
   height: 520px;
-  background-color: #0B111D;
+  background-color: #131822;
 }
 
 .full-stack {
@@ -217,40 +275,40 @@ export default {
   flex-direction: column;
   justify-content: space-between;
   align-items: center;
-  padding-top: 38px;
-  padding-bottom: 36px;
+  padding-top: 34px;
+  padding-bottom: 32px;
 }
 
 .top-hud {
-  width: 176px;
-  border-radius: 22px;
+  width: 168px;
+  border-radius: 20px;
   border-width: 1px;
-  padding-left: 12px;
-  padding-right: 12px;
-  padding-top: 8px;
-  padding-bottom: 8px;
+  padding-left: 10px;
+  padding-right: 10px;
+  padding-top: 6px;
+  padding-bottom: 6px;
   flex-direction: column;
 }
 
 .top-row {
-  width: 150px;
-  height: 30px;
+  width: 146px;
+  height: 26px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 4px;
+  margin-bottom: 2px;
 }
 
 .clock {
-  font-size: 16px;
+  font-size: 14px;
   font-weight: bold;
   color: #E5E7EB;
 }
 
 .limit-sign {
-  width: 30px;
-  height: 30px;
-  border-radius: 15px;
+  width: 26px;
+  height: 26px;
+  border-radius: 13px;
   background-color: #FFFFFF;
   border-width: 3px;
   border-color: #FF3B30;
@@ -259,50 +317,50 @@ export default {
 }
 
 .limit-text {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: bold;
   color: #000000;
 }
 
 .turn-row {
-  width: 150px;
+  width: 146px;
   flex-direction: row;
   align-items: center;
 }
 
 .arrow-img {
-  width: 40px;
-  height: 40px;
-  margin-right: 8px;
+  width: 32px;
+  height: 32px;
+  margin-right: 6px;
 }
 
 .turn-texts {
-  width: 102px;
+  width: 106px;
   flex-direction: column;
   justify-content: center;
 }
 
 .dist-text {
-  font-size: 22px;
+  font-size: 19px;
   font-weight: bold;
   color: #FFFFFF;
   lines: 1;
 }
 
 .road-text {
-  font-size: 12px;
+  font-size: 11px;
   color: #D1D5DB;
   lines: 1;
   text-overflow: ellipsis;
 }
 
 .bottom-hud {
-  width: 156px;
-  height: 50px;
-  border-radius: 25px;
+  width: 144px;
+  height: 40px;
+  border-radius: 20px;
   border-width: 1px;
-  padding-left: 14px;
-  padding-right: 14px;
+  padding-left: 12px;
+  padding-right: 12px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
@@ -314,15 +372,15 @@ export default {
 }
 
 .speed-val {
-  font-size: 24px;
+  font-size: 20px;
   font-weight: bold;
 }
 
 .speed-unit {
-  font-size: 10px;
+  font-size: 9px;
   color: #9CA3AF;
   margin-left: 2px;
-  margin-bottom: 3px;
+  margin-bottom: 2px;
 }
 
 .eta-group {
@@ -331,19 +389,19 @@ export default {
 }
 
 .eta-val {
-  font-size: 15px;
+  font-size: 13px;
   font-weight: bold;
   color: #30D158;
 }
 
 .rem-val {
-  font-size: 10px;
+  font-size: 9px;
   color: #9CA3AF;
 }
 
 .demo-hint {
   font-size: 10px;
   font-weight: bold;
-  color: #00E5FF;
+  color: #24B2FF;
 }
 </style>

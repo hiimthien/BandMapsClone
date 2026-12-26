@@ -36,6 +36,9 @@ workflows:
       - name: Package Payload into BandMaps-unsigned.ipa
         script: |
           cd ios
+          echo "=== Verify AppIcon inside BandMaps.app ==="
+          ls -la build/Build/Products/Release-iphoneos/BandMaps.app/AppIcon* build/Build/Products/Release-iphoneos/BandMaps.app/Assets.car || true
+          plutil -p build/Build/Products/Release-iphoneos/BandMaps.app/Info.plist | grep -E "CFBundleIcon|AppIcon" -A 4 || true
           mkdir -p dist/Payload
           cp -r build/Build/Products/Release-iphoneos/BandMaps.app dist/Payload/
           cd dist

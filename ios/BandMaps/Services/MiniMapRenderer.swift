@@ -1,14 +1,126 @@
 import Foundation
 import CoreLocation
 import MapKit
+import UIKit
 
-/// Projects the active Apple MapKit route polyline into Mi Band 10's heading-up 212x230 mini-map coordinate space
+/// Projects the active Apple MapKit route polyline into Mi Band 10's heading-up mini-map coordinate space
+/// AND renders real live Apple Maps 212x520 JPEG snapshots (`MKMapSnapshotter`) for streaming to Mi Band 10.
 struct MiniMapRenderer {
     struct ProjectionResult {
-        /// Compact list of [x, y] pixel points (max 24 points to keep BLE JSON payload lightweight)
         let points: [[Int]]
-        /// Highlighted next-turn dot [x, y] inside canvas if within viewport
         let nextTurnPoint: [Int]?
+    }
+
+    /// Renders a real live Apple Maps Dark Mode 212x520 JPEG snapshot centered around `userLocation`
+    /// with the active blue route polyline, turn waypoint, and compact GPS puck drawn on top.
+    static func renderLiveAppleMapJPEG(
+        polyline: MKPolyline?,
+        userLocation: CLLocationCoordinate2D,
+        headingDegrees: Double,
+        nextTurnCoordinate: CLLocationCoordinate2D?,
+        zoomMeters: Double = 360
+    ) async -> Data? {
+        let options = MKMapSnapshotter.Options()
+        options.size = CGSize(width: 212, height: 520)
+        options.scale = 1.0
+        options.traitCollection = UITraitCollection(userInterfaceStyle: .dark)
+        options.mapType = .standard
+        options.showsBuildings = true
+        options.pointOfInterestFilter = .includingAll
+
+        // Shift center slightly ahead of user along current heading so rider sees ~70% road ahead
+        let aheadMeters = zoomMeters * 0.28
+        let rad = headingDegrees * .pi / 180.0
+        let dLat = (aheadMeters * cos(rad)) / 111_132.92
+        let dLon = (aheadMeters * sin(rad)) / (111_412.84 * max(0.2, cos(userLocation.latitude * .pi / 180.0)))
+        let cameraCenter = CLLocationCoordinate2D(
+            latitude: userLocation.latitude + dLat,
+            longitude: userLocation.longitude + dLon
+        )
+
+        let camera = MKMapCamera(
+            lookingAtCenter: cameraCenter,
+            fromDistance: max(450, zoomMeters * 2.8),
+            pitch: 0,
+            heading: headingDegrees
+        )
+        options.camera = camera
+
+        let snapshotter = MKMapSnapshotter(options: options)
+        guard let snapshot = try? await snapshotter.start() else { return nil }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: options.size, format: format)
+
+        let composed = renderer.image { ctx in
+            snapshot.image.draw(at: .zero)
+            let cg = ctx.cgContext
+
+            // Draw real Apple Maps route polyline
+            if let polyline, polyline.pointCount >= 2 {
+                let pts = polyline.points()
+                let path = UIBezierPath()
+                var started = false
+                for i in 0..<polyline.pointCount {
+                    let pt = snapshot.point(for: pts[i].coordinate)
+                    if !started {
+                        path.move(to: pt)
+                        started = true
+                    } else {
+                        path.addLine(to: pt)
+                    }
+                }
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+
+                cg.saveGState()
+                UIColor(red: 0.02, green: 0.34, blue: 0.77, alpha: 1.0).setStroke()
+                path.lineWidth = 8.5
+                path.stroke()
+
+                UIColor(red: 0.14, green: 0.70, blue: 1.0, alpha: 1.0).setStroke()
+                path.lineWidth = 5.5
+                path.stroke()
+                cg.restoreGState()
+            }
+
+            // Draw next turn dot
+            if let turnCoord = nextTurnCoordinate {
+                let tp = snapshot.point(for: turnCoord)
+                if tp.x >= 0 && tp.x <= 212 && tp.y >= 0 && tp.y <= 520 {
+                    let dot = CGRect(x: tp.x - 5, y: tp.y - 5, width: 10, height: 10)
+                    UIColor.white.setFill()
+                    UIBezierPath(ovalIn: dot).fill()
+                    UIColor.systemBlue.setStroke()
+                    let ring = UIBezierPath(ovalIn: dot)
+                    ring.lineWidth = 2.5
+                    ring.stroke()
+                }
+            }
+
+            // Draw compact Apple/Google Maps style GPS puck at user's exact location
+            let up = snapshot.point(for: userLocation)
+            let haloRect = CGRect(x: up.x - 16, y: up.y - 16, width: 32, height: 32)
+            UIColor(red: 0.14, green: 0.70, blue: 1.0, alpha: 0.25).setFill()
+            UIBezierPath(ovalIn: haloRect).fill()
+
+            let puckRect = CGRect(x: up.x - 9, y: up.y - 9, width: 18, height: 18)
+            UIColor.white.setFill()
+            UIBezierPath(ovalIn: puckRect).fill()
+
+            let arrow = UIBezierPath()
+            arrow.move(to: CGPoint(x: up.x, y: up.y - 6))
+            arrow.addLine(to: CGPoint(x: up.x + 5, y: up.y + 4.5))
+            arrow.addLine(to: CGPoint(x: up.x, y: up.y + 2))
+            arrow.addLine(to: CGPoint(x: up.x - 5, y: up.y + 4.5))
+            arrow.close()
+            UIColor.systemBlue.setFill()
+            arrow.fill()
+        }
+
+        return composed.jpegData(compressionQuality: 0.42)
     }
 
     /// Projects geographic coordinates around `userLocation` rotated by `headingDegrees` (heading-up)

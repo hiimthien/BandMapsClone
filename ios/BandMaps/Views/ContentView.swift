@@ -22,6 +22,7 @@ struct ContentView: View {
     @State private var showBandPreview = true
     @State private var showSpeedOverrideDialog = false
     @State private var incomingLinkBanner: String?
+    @State private var lastSnapshotTime: Date = .distantPast
 
     private var effectiveSpeedLimit: Int? {
         speedService.currentSpeedLimit?.limitKmh
@@ -121,7 +122,11 @@ struct ContentView: View {
 
                     VStack(alignment: .trailing, spacing: 10) {
                         if showBandPreview {
-                            BandPreviewCapsuleView(payload: bandManager.latestPayload, scale: 0.44)
+                            BandPreviewCapsuleView(
+                                payload: bandManager.latestPayload,
+                                liveMapImage: bandManager.liveMapSnapshotImage,
+                                scale: 0.44
+                            )
                                 .onTapGesture {
                                     showBandSettings = true
                                 }
@@ -799,7 +804,7 @@ struct ContentView: View {
             viewRadiusMeters: Double(bandManager.config.miniMapZoomMeters)
         )
 
-        // 6. Push payload to Mi Band 10 (BLE Vela + ANCS fallback)
+        // 6. Push telemetry payload to Mi Band 10 (BLE Vela + ANCS fallback)
         bandManager.pushNavigationUpdate(
             isActive: true,
             maneuver: navService.currentManeuver,
@@ -814,5 +819,27 @@ struct ContentView: View {
             miniMapPoints: projected.points,
             nextTurnPoint: projected.nextTurnPoint
         )
+
+        // 7. Capture & stream real live Apple Maps 212x520 JPEG snapshot every ~4.5s to Mi Band 10!
+        let now = Date()
+        if now.timeIntervalSince(lastSnapshotTime) >= 4.5 {
+            lastSnapshotTime = now
+            let poly = navService.activeRoute?.polyline
+            let coord = location.coordinate
+            let heading = locationManager.headingDegrees
+            let turnCoord = navService.nextTurnCoordinate()
+            let zoomM = Double(bandManager.config.miniMapZoomMeters)
+            Task {
+                if let jpeg = await MiniMapRenderer.renderLiveAppleMapJPEG(
+                    polyline: poly,
+                    userLocation: coord,
+                    headingDegrees: heading,
+                    nextTurnCoordinate: turnCoord,
+                    zoomMeters: max(320, zoomM)
+                ) {
+                    bandManager.pushLiveMapSnapshotIfDue(jpeg)
+                }
+            }
+        }
     }
 }

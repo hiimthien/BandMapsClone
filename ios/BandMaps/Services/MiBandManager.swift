@@ -336,18 +336,18 @@ final class MiBandManager: NSObject, ObservableObject {
 
         let arrow: String
         switch maneuver {
-        case .turnLeft, .slightLeft, .sharpLeft: arrow = "⬅️"
-        case .turnRight, .slightRight, .sharpRight: arrow = "➡️"
-        case .uTurn: arrow = "↩️"
-        case .roundabout: arrow = "🔄"
-        case .arrive: arrow = "🏁"
-        default: arrow = "⬆️"
+        case .turnLeft, .slightLeft, .sharpLeft: arrow = "←"
+        case .turnRight, .slightRight, .sharpRight: arrow = "→"
+        case .uTurn: arrow = "↩"
+        case .roundabout: arrow = "↻"
+        case .arrive: arrow = "★"
+        default: arrow = "↑"
         }
 
         let title: String
         let body: String
         if alert == .overspeed {
-            title = "⚠️ QUÁ TỐC ĐỘ \(speedKmh)/\(limitKmh) km/h"
+            title = "! QUÁ TỐC ĐỘ \(speedKmh)/\(limitKmh) km/h"
             body = "\(arrow) \(maneuver.shortVietnameseLabel) sau \(distanceMeters)m • \(roadName)"
         } else {
             title = "\(arrow) \(maneuver.shortVietnameseLabel) sau \(distanceMeters)m"
@@ -523,30 +523,56 @@ extension MiBandManager: CBPeripheralDelegate {
             guard let chars = service.characteristics else { return }
             for char in chars {
                 switch char.uuid {
-                case XiaomiBLEConstants.charNotifyProtoUUID:
+                // Xiaomi Smart Band 9 / 10 BLE V2 (FE95 -> 0050 / 005E / 005F)
+                case XiaomiBLEConstants.charVersionInfoUUID:
+                    peripheral.readValue(for: char)
+                    self.log(.info, "Đang đọc thông tin phiên bản 0050...")
+                case XiaomiBLEConstants.charV2NotifyUUID:
                     self.notifyCharacteristic = char
                     peripheral.setNotifyValue(true, for: char)
-                    self.log(.info, "Đã bật Notify trên characteristic 0051.")
-                case XiaomiBLEConstants.charWriteProtoUUID:
+                    self.log(.info, "Đã gắn RX Notify Mi Band 10 (005E).")
+                case XiaomiBLEConstants.charV2WriteUUID:
                     self.writeCharacteristic = char
-                    self.log(.info, "Đã gắn TX Protobuf characteristic 0052.")
-                case XiaomiBLEConstants.charMassDataUUID:
                     self.massDataCharacteristic = char
-                    self.log(.info, "Đã gắn TX Interconnect/MassData characteristic 0053.")
+                    if char.properties.contains(.notify) {
+                        peripheral.setNotifyValue(true, for: char)
+                    }
+                    self.log(.info, "Đã gắn TX/Data Mi Band 10 (005F).")
+
+                // Legacy Band 8 fallback (0051 / 0052 / 0053)
+                case XiaomiBLEConstants.charNotifyProtoUUID:
+                    if self.notifyCharacteristic == nil {
+                        self.notifyCharacteristic = char
+                        peripheral.setNotifyValue(true, for: char)
+                        self.log(.info, "Đã bật Notify trên characteristic 0051.")
+                    }
+                case XiaomiBLEConstants.charWriteProtoUUID:
+                    if self.writeCharacteristic == nil {
+                        self.writeCharacteristic = char
+                        self.log(.info, "Đã gắn TX Protobuf characteristic 0052.")
+                    }
+                case XiaomiBLEConstants.charMassDataUUID:
+                    if self.massDataCharacteristic == nil {
+                        self.massDataCharacteristic = char
+                        self.log(.info, "Đã gắn TX Interconnect/MassData characteristic 0053.")
+                    }
                 default:
                     self.log(.info, "Char khác: \(char.uuid.uuidString) [props=\(char.properties.rawValue)]")
                     break
                 }
             }
 
-            // Begin Xiaomi AuthKey handshake once TX/RX characteristics are discovered
+            // Begin Xiaomi AuthKey handshake once TX characteristic (005F or 0052) is discovered
             if let tx = self.writeCharacteristic {
                 if self.config.isAuthKeyValid {
                     let req = self.bleProtocol.buildAuthNonceRequest(phoneId: self.config.phoneId)
-                    peripheral.writeValue(req, for: tx, type: .withResponse)
-                    self.log(.tx, "Đã gửi gói Auth Nonce (phone_id: \(self.config.phoneId.isEmpty ? "mặc định" : self.config.phoneId)).")
+                    let writeType: CBCharacteristicWriteType = tx.properties.contains(.writeWithoutResponse)
+                        ? .withoutResponse
+                        : .withResponse
+                    peripheral.writeValue(req, for: tx, type: writeType)
+                    self.log(.tx, "Đã gửi gói Auth Nonce qua \(tx.uuid.uuidString) (\(req.count)B, \(writeType == .withoutResponse ? "noResp" : "withResp")).")
                 } else {
-                    self.log(.warning, "Chưa nhập AuthKey 32 ký tự hợp lệ — BLE ở chế độ chờ, tự dùng ANCS dự phòng.")
+                    self.log(.warning, "Chưa nhập AuthKey 32 ký tự hợp lệ — dùng chế độ ANCS dự phòng.")
                     self.connectionState = self.config.syncMode == .directBLEVela ? .handshaking : .ancsOnly
                 }
             }
@@ -556,14 +582,23 @@ extension MiBandManager: CBPeripheralDelegate {
     nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard let data = characteristic.value else { return }
         Task { @MainActor in
-            self.log(.rx, "Nhận \(data.count) bytes từ \(characteristic.uuid.uuidString)")
+            let hexPreview = data.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
+            self.log(.rx, "Nhận \(data.count)B từ \(characteristic.uuid.uuidString): \(hexPreview)")
+
+            if characteristic.uuid == XiaomiBLEConstants.charVersionInfoUUID {
+                return
+            }
+
             if !self.bleProtocol.isAuthenticated,
                let authKey = self.config.authKeyData,
                let tx = self.writeCharacteristic {
                 if let verifyPacket = self.bleProtocol.handleBandNonceResponse(data, authKeyData: authKey) {
-                    peripheral.writeValue(verifyPacket, for: tx, type: .withResponse)
+                    let writeType: CBCharacteristicWriteType = tx.properties.contains(.writeWithoutResponse)
+                        ? .withoutResponse
+                        : .withResponse
+                    peripheral.writeValue(verifyPacket, for: tx, type: writeType)
                     self.connectionState = .connected
-                    self.log(.tx, "Đã gửi HMAC-SHA256 xác thực AuthKey → Kênh Vela BLE sẵn sàng!")
+                    self.log(.tx, "Đã gửi HMAC-SHA256 qua \(tx.uuid.uuidString) → Kênh Vela BLE sẵn sàng!")
                 }
             }
         }

@@ -10,11 +10,16 @@ enum XiaomiBLEConstants {
     /// Alternate Xiaomi Fitness / Wearable custom service UUID seen on Band 8/9/10
     static let wearableServiceUUID = CBUUID(string: "00003802-0000-1000-8000-00805F9B34FB")
 
-    /// Xiaomi Protobuf RX (Notify from band)
+    /// Xiaomi Band 9 / 10 BLE V2 Info / Version (Read)
+    static let charVersionInfoUUID = CBUUID(string: "00000050-0000-1000-8000-00805F9B34FB")
+    /// Xiaomi Band 9 / 10 BLE V2 Protobuf RX (Notify)
+    static let charV2NotifyUUID = CBUUID(string: "0000005E-0000-1000-8000-00805F9B34FB")
+    /// Xiaomi Band 9 / 10 BLE V2 Protobuf TX (WriteWithoutResponse + Notify)
+    static let charV2WriteUUID = CBUUID(string: "0000005F-0000-1000-8000-00805F9B34FB")
+
+    /// Legacy Xiaomi Band 8 Protobuf RX/TX/Mass characteristics (fallback)
     static let charNotifyProtoUUID = CBUUID(string: "00000051-0000-1000-8000-00805F9B34FB")
-    /// Xiaomi Protobuf TX (Write from iPhone to band)
     static let charWriteProtoUUID = CBUUID(string: "00000052-0000-1000-8000-00805F9B34FB")
-    /// Xiaomi High-Speed Mass/Interconnect Data Channel (used for Vela RPK / asset streaming)
     static let charMassDataUUID = CBUUID(string: "00000053-0000-1000-8000-00805F9B34FB")
 
     /// Packet Command Types (aligned with Xiaomi Wearable Protobuf schema)

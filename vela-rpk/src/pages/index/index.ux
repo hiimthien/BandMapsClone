@@ -206,7 +206,7 @@ export default {
     this.clockTimer = setInterval(() => {
       this.updateClock()
       this.keepAwake(true)
-    }, 15000)
+    }, 30000)
     this.setupInterconnect()
   },
 
@@ -230,8 +230,7 @@ export default {
     try {
       this.conn = interconnect.instance()
       this.conn.onmessage = (event) => {
-        this.phoneConnected = true
-        this.keepAwake(true)
+        if (!this.phoneConnected) this.phoneConnected = true
         try {
           const payloadStr = event && typeof event.data !== 'undefined' ? event.data : event
           const raw = typeof payloadStr === 'string' ? JSON.parse(payloadStr) : payloadStr
@@ -282,8 +281,9 @@ export default {
   },
 
   handleLiveMapChunk(pkt) {
-    // Reassemble real Apple Maps JPEG snapshot streamed from iPhone: {img:1, id, i, n, d}
-    if (pkt.id !== this.imgId) {
+    // Drop stale chunks from older frames to keep RAM & CPU ultra-light on Mi Band 10
+    if (pkt.id < this.imgId) return
+    if (pkt.id > this.imgId) {
       this.imgId = pkt.id
       this.imgTotal = pkt.n
       this.imgReceived = 0
@@ -293,7 +293,8 @@ export default {
     if (!this.imgChunks[pkt.i]) {
       this.imgChunks[pkt.i] = pkt.d
       this.imgReceived++
-      if (this.liveFramesCount === 0) {
+      // Avoid per-chunk DOM repaints once live map is already displaying
+      if (this.liveFramesCount === 0 && (this.imgReceived % 2 === 0 || this.imgReceived === this.imgTotal)) {
         this.rxProgressText = `${this.imgReceived}/${this.imgTotal}`
       }
     }
@@ -314,7 +315,7 @@ export default {
             this.liveSlot = nextSlot
             this.liveMapUri = targetUri
             this.liveFramesCount++
-            this.rxProgressText = ''
+            if (this.rxProgressText) this.rxProgressText = ''
             try { file.delete({ uri: oldUri }) } catch (e) {}
           },
           fail: (msg, code) => {
@@ -329,16 +330,25 @@ export default {
 
   applyPayload(p) {
     if (!p) return
-    this.phoneConnected = true
-    this.isActive = p.act === 1
-    this.dir = p.dir || 'S'
-    this.distanceMeters = p.dist || 0
-    this.remainingMeters = p.rem || 0
-    this.etaMinutes = p.eta || 0
-    if (p.road) this.roadName = p.road
-    this.currentSpeed = p.spd || 0
-    this.speedLimit = p.lim || 0
-    this.alertLevel = p.alrt || 0
+    // Strict dirty-checking: only touch reactive fields that changed to eliminate needless LVGL redraws!
+    if (!this.phoneConnected) this.phoneConnected = true
+    const nextAct = p.act === 1
+    if (this.isActive !== nextAct) this.isActive = nextAct
+    const nextDir = p.dir || 'S'
+    if (this.dir !== nextDir) this.dir = nextDir
+    const nextDist = p.dist || 0
+    if (this.distanceMeters !== nextDist) this.distanceMeters = nextDist
+    const nextRem = p.rem || 0
+    if (this.remainingMeters !== nextRem) this.remainingMeters = nextRem
+    const nextEta = p.eta || 0
+    if (this.etaMinutes !== nextEta) this.etaMinutes = nextEta
+    if (p.road && this.roadName !== p.road) this.roadName = p.road
+    const nextSpd = p.spd || 0
+    if (this.currentSpeed !== nextSpd) this.currentSpeed = nextSpd
+    const nextLim = p.lim || 0
+    if (this.speedLimit !== nextLim) this.speedLimit = nextLim
+    const nextAlrt = p.alrt || 0
+    if (this.alertLevel !== nextAlrt) this.alertLevel = nextAlrt
     if (p.vib > 0) this.triggerHaptic(p.vib)
   },
 
@@ -352,7 +362,8 @@ export default {
     const now = new Date()
     const hh = String(now.getHours()).padStart(2, '0')
     const mm = String(now.getMinutes()).padStart(2, '0')
-    this.clockText = `${hh}:${mm}`
+    const nextClock = `${hh}:${mm}`
+    if (this.clockText !== nextClock) this.clockText = nextClock
   }
 }
 </script>
@@ -372,6 +383,7 @@ export default {
 .full-map-img {
   width: 212px;
   height: 520px;
+  object-fit: cover;
 }
 
 .hud-layer {

@@ -3,6 +3,7 @@ import MapKit
 import UIKit
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var locationManager: LocationManager
     @EnvironmentObject private var navService: MapNavigationService
     @EnvironmentObject private var speedService: SpeedLimitService
@@ -23,6 +24,9 @@ struct ContentView: View {
     @State private var showSpeedOverrideDialog = false
     @State private var incomingLinkBanner: String?
     @State private var lastSnapshotTime: Date = .distantPast
+    @State private var lastSnapshotLocation: CLLocation?
+    @State private var lastSnapshotHeading: Double = -999
+    @State private var isRenderingSnapshot: Bool = false
 
     private var effectiveSpeedLimit: Int? {
         speedService.currentSpeedLimit?.limitKmh
@@ -798,27 +802,34 @@ struct ContentView: View {
             )
         }
 
-        // 4. Follow-heading 3D camera on iPhone 12 Pro
-        cameraPosition = .camera(
-            MapCamera(
-                centerCoordinate: location.coordinate,
-                distance: 580,
-                heading: locationManager.headingDegrees,
-                pitch: 54
+        // 4. Follow-heading 3D camera on iPhone 12 Pro (skip GPU work when phone is locked in pocket!)
+        if scenePhase == .active {
+            cameraPosition = .camera(
+                MapCamera(
+                    centerCoordinate: location.coordinate,
+                    distance: 580,
+                    heading: locationManager.headingDegrees,
+                    pitch: 54
+                )
             )
-        )
+        }
 
-        // 5. Project heading-up route polyline for Mi Band 10 (212x230 mini-map)
-        let model = bandManager.config.bandModel
-        let projected = MiniMapRenderer.projectRoute(
-            polyline: navService.activeRoute?.polyline,
-            userLocation: location.coordinate,
-            headingDegrees: locationManager.headingDegrees,
-            nextTurnCoordinate: navService.nextTurnCoordinate(),
-            canvasWidth: model.screenWidthPx,
-            canvasHeight: model.miniMapHeightPx,
-            viewRadiusMeters: Double(bandManager.config.miniMapZoomMeters)
-        )
+        // 5. Project heading-up route polyline only when iPhone mini-preview is visible in foreground
+        let projected: MiniMapRenderer.ProjectionResult
+        if scenePhase == .active && showBandPreview {
+            let model = bandManager.config.bandModel
+            projected = MiniMapRenderer.projectRoute(
+                polyline: navService.activeRoute?.polyline,
+                userLocation: location.coordinate,
+                headingDegrees: locationManager.headingDegrees,
+                nextTurnCoordinate: navService.nextTurnCoordinate(),
+                canvasWidth: model.screenWidthPx,
+                canvasHeight: model.miniMapHeightPx,
+                viewRadiusMeters: Double(bandManager.config.miniMapZoomMeters)
+            )
+        } else {
+            projected = MiniMapRenderer.ProjectionResult(points: [], nextTurnPoint: nil)
+        }
 
         // 6. Push telemetry payload to Mi Band 10 (BLE Vela + ANCS fallback)
         bandManager.pushNavigationUpdate(
@@ -897,13 +908,32 @@ struct ContentView: View {
     }
 
     private func captureAndStreamLiveMap(coordinate: CLLocationCoordinate2D, heading: Double, force: Bool) {
+        guard !isRenderingSnapshot else { return }
         let now = Date()
-        guard force || now.timeIntervalSince(lastSnapshotTime) >= 4.0 else { return }
+        let minInterval: TimeInterval = force ? 0.5 : 3.5
+        guard now.timeIntervalSince(lastSnapshotTime) >= minInterval else { return }
+
+        // Smart movement / heading gate: avoid wasting BLE bandwidth & watch MCU when stopped at red light
+        if !force, let prevLoc = lastSnapshotLocation {
+            let movedMeters = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+                .distance(from: prevLoc)
+            var headingDiff = abs(heading - lastSnapshotHeading).truncatingRemainder(dividingBy: 360)
+            if headingDiff > 180 { headingDiff = 360 - headingDiff }
+            if movedMeters < 18 && headingDiff < 15 && now.timeIntervalSince(lastSnapshotTime) < 18 {
+                return
+            }
+        }
+
+        isRenderingSnapshot = true
         lastSnapshotTime = now
+        lastSnapshotLocation = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        lastSnapshotHeading = heading
+
         let poly = navService.activeRoute?.polyline
         let turnCoord = navService.nextTurnCoordinate()
         let zoomM = Double(bandManager.config.miniMapZoomMeters)
         Task {
+            defer { isRenderingSnapshot = false }
             if let jpeg = await MiniMapRenderer.renderLiveAppleMapJPEG(
                 polyline: poly,
                 userLocation: coordinate,

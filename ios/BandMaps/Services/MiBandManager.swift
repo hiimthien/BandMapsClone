@@ -69,6 +69,7 @@ final class MiBandManager: NSObject, ObservableObject {
 
     private var sequenceNumber: Int = 0
     private var lastBlePushDate: Date = .distantPast
+    private var lastBleTelemetrySignature: String = ""
     private var lastAncsSignature: String = ""
     private var lastAncsDate: Date = .distantPast
     private var lastAlertLevel: BandAlertLevel = .normal
@@ -240,18 +241,34 @@ final class MiBandManager: NSObject, ObservableObject {
             sun: config.sunlightHighContrast ? 1 : 0
         )
 
-        latestPayload = payload
+        // Only publish latestPayload when visible fields changed (prevents 60Hz SwiftUI Map redraws!)
+        if latestPayload.act != payload.act ||
+            latestPayload.dir != payload.dir ||
+            latestPayload.dist != payload.dist ||
+            latestPayload.spd != payload.spd ||
+            latestPayload.lim != payload.lim ||
+            latestPayload.alrt != payload.alrt ||
+            latestPayload.road != payload.road {
+            latestPayload = payload
+        }
 
         if shouldPulseVibration && config.phoneHapticsEnabled {
             let generator = UINotificationFeedbackGenerator()
             generator.notificationOccurred(alert == .overspeed ? .error : .warning)
         }
 
+        // Delta-deduplicate BLE telemetry so unchanged cruising frames don't spam the watch MCU
+        let distBucket = distInt > 200 ? (distInt / 10) * 10 : (distInt / 5) * 5
+        let sig = "\(isActive ? 1 : 0)|\(maneuver.bandCode)|\(distBucket)|\(speedInt)|\(limitInt)|\(alert.rawValue)|\(payload.road)"
         let now = Date()
-        let bleInterval = shouldPulseVibration ? 0.15 : 0.70
-        if now.timeIntervalSince(lastBlePushDate) >= bleInterval {
+        let bleInterval = shouldPulseVibration ? 0.12 : 0.75
+        let isUrgent = shouldPulseVibration || alert != .normal
+        if (sig != lastBleTelemetrySignature && now.timeIntervalSince(lastBlePushDate) >= bleInterval) ||
+            (shouldPulseVibration) ||
+            now.timeIntervalSince(lastBlePushDate) >= 3.5 {
+            lastBleTelemetrySignature = sig
             lastBlePushDate = now
-            sendPayloadToVelaAppIfReady(payload)
+            sendPayloadToVelaAppIfReady(payload, urgent: isUrgent)
         }
 
         // When BLE is connected to Mi Band 10, NEVER spam iOS notifications on top of the watch map —
@@ -321,7 +338,7 @@ final class MiBandManager: NSObject, ObservableObject {
         log(.tx, "Đã hẹn gửi thông báo ảnh sắp rẽ sau \(Int(delaySeconds)) giây — hãy khóa màn hình iPhone ngay!")
     }
 
-    /// Streams a real 212x520 Apple Maps JPEG snapshot to Mi Band 10 `com.bandmaps.vela` in ACK-paced Base64 JSON chunks
+    /// Streams a real 160x392 Apple Maps JPEG snapshot to Mi Band 10 `com.bandmaps.vela` in ACK-paced Base64 JSON chunks
     func pushLiveMapSnapshotIfDue(_ jpegData: Data, force: Bool = false) {
         liveMapSnapshotImage = UIImage(data: jpegData)
 
@@ -333,50 +350,60 @@ final class MiBandManager: NSObject, ObservableObject {
         guard pendingDataFrames.count <= 2 else { return }
 
         let now = Date()
-        guard force || now.timeIntervalSince(lastLiveMapPushDate) >= 4.0 else { return }
+        guard force || now.timeIntervalSince(lastLiveMapPushDate) >= 3.2 else { return }
         lastLiveMapPushDate = now
-
-        let b64 = jpegData.base64EncodedString()
-        let chunkLen = 640
-        var slices: [String] = []
-        var idx = b64.startIndex
-        while idx < b64.endIndex {
-            let end = b64.index(idx, offsetBy: chunkLen, limitedBy: b64.endIndex) ?? b64.endIndex
-            slices.append(String(b64[idx..<end]))
-            idx = end
-        }
 
         liveMapImageId += 1
         let imageId = liveMapImageId
-        let total = slices.count
-        for (i, slice) in slices.enumerated() {
-            let chunkJSON = "{\"img\":1,\"id\":\(imageId),\"i\":\(i),\"n\":\(total),\"d\":\"\(slice)\"}"
-            let cmd = bleProtocol.buildSendRawPhoneMessageCommand(
-                packageName: config.velaPackageName,
-                fingerprint: fp,
-                content: Data(chunkJSON.utf8)
-            )
-            sendCommand(cmd, encrypted: true)
+        let pkgName = config.velaPackageName
+
+        // Encode Base64 & slice off the MainActor so iPhone 12 Pro UI stays locked at 60fps
+        Task.detached(priority: .utility) { [weak self] in
+            let b64 = jpegData.base64EncodedString()
+            let chunkLen = 680
+            var slices: [String] = []
+            slices.reserveCapacity((b64.count / chunkLen) + 1)
+            var idx = b64.startIndex
+            while idx < b64.endIndex {
+                let end = b64.index(idx, offsetBy: chunkLen, limitedBy: b64.endIndex) ?? b64.endIndex
+                slices.append(String(b64[idx..<end]))
+                idx = end
+            }
+            let total = slices.count
+            let chunkPayloads: [Data] = slices.enumerated().map { (i, slice) in
+                Data("{\"img\":1,\"id\":\(imageId),\"i\":\(i),\"n\":\(total),\"d\":\"\(slice)\"}".utf8)
+            }
+
+            await MainActor.run {
+                guard let self, self.bleProtocol.isAuthenticated, self.pendingDataFrames.count <= 2 else { return }
+                for chunkBytes in chunkPayloads {
+                    let cmd = self.bleProtocol.buildSendRawPhoneMessageCommand(
+                        packageName: pkgName,
+                        fingerprint: fp,
+                        content: chunkBytes
+                    )
+                    self.sendCommand(cmd, encrypted: true, urgent: false)
+                }
+            }
         }
-        log(.tx, "→ Đang truyền Apple Maps thật (\(jpegData.count / 1024)KB, \(total) mảnh, ACK-paced)...")
     }
 
     // MARK: - BLE V2/V3 Frame Queue & ACK-Paced Encrypted Transmission
 
-    private func sendPayloadToVelaAppIfReady(_ payload: BandNavigationPayload) {
+    private func sendPayloadToVelaAppIfReady(_ payload: BandNavigationPayload, urgent: Bool = false) {
         guard bleProtocol.isAuthenticated,
               let fp = bleProtocol.targetAppFingerprint else {
             return
         }
-        // Don't starve an ongoing image stream with high-frequency telemetry
-        if pendingDataFrames.count > 6 { return }
+        // Let urgent turn/overspeed alerts jump ahead of image chunks; skip non-urgent ticks if busy
+        if !urgent && pendingDataFrames.count > 4 { return }
         do {
             let cmd = try bleProtocol.buildSendPhoneMessageCommand(
                 packageName: config.velaPackageName,
                 fingerprint: fp,
                 payload: payload
             )
-            sendCommand(cmd, encrypted: true)
+            sendCommand(cmd, encrypted: true, urgent: urgent)
             packetsSentCount += 1
             lastSyncTimestamp = Date()
         } catch {
@@ -384,9 +411,14 @@ final class MiBandManager: NSObject, ObservableObject {
         }
     }
 
-    private func sendCommand(_ protobuf: Data, encrypted: Bool) {
+    private func sendCommand(_ protobuf: Data, encrypted: Bool, urgent: Bool = false) {
         let encoded = bleProtocol.encodeCommandFrameWithSeq(protobuf, encrypted: encrypted)
-        pendingDataFrames.append(PendingL1Frame(seq: encoded.seq, frame: encoded.frame))
+        let item = PendingL1Frame(seq: encoded.seq, frame: encoded.frame)
+        if urgent && !pendingDataFrames.isEmpty {
+            pendingDataFrames.insert(item, at: 0)
+        } else {
+            pendingDataFrames.append(item)
+        }
         flushPendingDataFrames()
     }
 

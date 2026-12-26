@@ -299,16 +299,18 @@ struct BandConnectionView: View {
             ) { result in
                 switch result {
                 case .success(let urls):
-                    if let creds = MiFitnessKeyImporter.scan(urls: urls) {
+                    let report = MiFitnessKeyImporter.scanWithReport(urls: urls)
+                    if let creds = report.credentials {
                         bandManager.config.authKeyHex = creds.authKeyHex
                         if let pid = creds.phoneId {
                             bandManager.config.phoneId = pid
                         }
                         bandManager.config.syncMode = .hybrid
-                        importResultMessage = "Đã lấy thành công AuthKey từ \(creds.sourceFilename)!"
+                        let hint = creds.deviceHint.map { " (\($0))" } ?? ""
+                        importResultMessage = "Đã lấy AuthKey\(hint) từ \(creds.sourceFilename) (đã quét \(report.scannedFileCount) tệp)!"
                         bandManager.log(.info, "Đã nhập AuthKey tự động từ \(creds.sourceFilename).")
                     } else {
-                        importResultMessage = "Không tìm thấy encryptKey trong mục đã chọn. Hãy chọn thư mục 'Mi Fitness' trong 'Trên iPhone của tôi' hoặc file log/DB bên trong."
+                        importResultMessage = "Đã quét \(report.scannedFileCount) tệp nhưng chưa thấy encryptKey. Hãy mở vào thư mục 'MHWCahe' → chọn file 'manifest.sqlite' hoặc bấm 'Mở' ngay trên thư mục 'Mi Fitness'."
                     }
                 case .failure(let error):
                     importResultMessage = "Lỗi mở Tệp: \(error.localizedDescription)"

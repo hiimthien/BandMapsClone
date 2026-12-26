@@ -263,10 +263,21 @@ final class MiBandManager: NSObject, ObservableObject {
         latestPayload = testPayload
         sendViaBLEIfReady(payload: testPayload)
         sendLocalANCSNotification(
-            title: "↪ Rẽ phải sau 80 m • Đ. Nguyễn Huệ",
-            body: "Test BandMaps → Mi Band 10 (58/50 km/h)"
+            title: "➡️ Rẽ phải sau 80m • Đ. Nguyễn Huệ",
+            body: "BandMaps → Mi Band 10 (58/50 km/h)",
+            delaySeconds: nil
         )
         log(.tx, "Đã gửi gói kiểm tra tới Mi Band 10 (BLE + ANCS).")
+    }
+
+    /// Schedules a test turn alert 5 seconds later so the user can lock the iPhone screen and verify Mi Band 10 ANCS delivery
+    func sendDelayedLockScreenTestAlert(delaySeconds: TimeInterval = 5) {
+        sendLocalANCSNotification(
+            title: "➡️ Rẽ phải sau 100m • Đường Số 1",
+            body: "BandMaps đang kết nối Mi Band 10 thành công!",
+            delaySeconds: delaySeconds
+        )
+        log(.tx, "Đã hẹn gửi thông báo test sau \(Int(delaySeconds)) giây — hãy khóa màn hình iPhone ngay!")
     }
 
     // MARK: - BLE Transmission
@@ -342,21 +353,34 @@ final class MiBandManager: NSObject, ObservableObject {
             title = "\(arrow) \(maneuver.shortVietnameseLabel) sau \(distanceMeters)m"
             body = roadName.isEmpty ? "Tiếp tục theo lộ trình" : roadName
         }
-        sendLocalANCSNotification(title: title, body: body)
+        sendLocalANCSNotification(title: title, body: body, delaySeconds: nil)
     }
 
-    private func sendLocalANCSNotification(title: String, body: String) {
+    private func sendLocalANCSNotification(title: String, body: String, delaySeconds: TimeInterval?) {
+        let center = UNUserNotificationCenter.current()
+        // Clear old turn notifications so Mi Band 10 always triggers a fresh alert
+        center.removeAllDeliveredNotifications()
+
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = nil // Silent on iPhone so Band vibrates cleanly via ANCS
+        // Non-nil sound is REQUIRED on iOS for ANCS to forward & vibrate Bluetooth wearables like Mi Band 10
+        content.sound = .default
+        content.interruptionLevel = .active
+
+        let trigger: UNNotificationTrigger?
+        if let delay = delaySeconds, delay > 0 {
+            trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
+        } else {
+            trigger = nil
+        }
 
         let request = UNNotificationRequest(
-            identifier: "bandmaps.turn.alert",
+            identifier: "bandmaps.turn.\(UUID().uuidString)",
             content: content,
-            trigger: nil
+            trigger: trigger
         )
-        UNUserNotificationCenter.current().add(request)
+        center.add(request)
     }
 
     // MARK: - Helpers
@@ -440,6 +464,11 @@ extension MiBandManager: CBCentralManagerDelegate {
 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         Task { @MainActor in
+            if !self.config.isAuthKeyValid && self.config.syncMode != .directBLEVela {
+                self.log(.info, "Chưa nhập AuthKey — chuyển sang chế độ ANCS (Mi Fitness) để nhận chỉ đường ngay.")
+                self.connectionState = .ancsOnly
+                return
+            }
             self.log(.info, "Đã thiết lập kết nối GATT với \(peripheral.name ?? "Mi Band 10"). Đang dò dịch vụ Xiaomi...")
             self.connectionState = .handshaking
             peripheral.discoverServices([

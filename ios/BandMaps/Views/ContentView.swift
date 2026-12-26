@@ -654,6 +654,12 @@ struct ContentView: View {
                 distanceText: MapNavigationService.formatDistance(route.distance)
             )
         }
+        // Immediately push initial turn & mini-map to Mi Band 10 even while stationary at 0 km/h
+        if let loc = locationManager.currentLocation {
+            handleLocationTick(loc)
+        } else if let firstCoord = navService.activeRouteCoordinates.first {
+            handleLocationTick(CLLocation(latitude: firstCoord.latitude, longitude: firstCoord.longitude))
+        }
         recenterCamera()
     }
 

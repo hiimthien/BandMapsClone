@@ -55,11 +55,23 @@ struct BandConnectionView: View {
                                 voiceService.speak("Kiểm tra kết nối Mi Band 10. Rẽ phải sau 80 mét vào đường Nguyễn Huệ.")
                             }
                         } label: {
-                            Label("Test rung", systemImage: "bell.badge.fill")
+                            Label("Test ngay", systemImage: "bell.badge.fill")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
                     }
+
+                    Button {
+                        bandManager.sendDelayedLockScreenTestAlert(delaySeconds: 5)
+                    } label: {
+                        Label("Test khóa màn hình (5 giây) → Mi Band 10", systemImage: "lock.iphone")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    Text("Mẹo: Bấm nút xanh trên rồi tắt màn hình iPhone ngay — sau 5 giây Mi Band 10 sẽ rung báo chỉ đường (đảm bảo đã bật thông báo BandMaps hoặc 'Ứng dụng khác' trong Mi Fitness).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
 
                 // Discovered BLE Devices

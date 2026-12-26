@@ -1,5 +1,6 @@
 import SwiftUI
 import MapKit
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject private var locationManager: LocationManager
@@ -33,50 +34,58 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            // MARK: - Full-Screen Apple MapKit Canvas
-            Map(position: $cameraPosition) {
-                UserAnnotation()
+            // MARK: - Full-Screen Apple MapKit Canvas (Tap anywhere to pick POI or drop pin!)
+            MapReader { proxy in
+                Map(position: $cameraPosition) {
+                    UserAnnotation()
 
-                if let route = navService.activeRoute {
-                    MapPolyline(route.polyline)
-                        .stroke(Color.cyan.opacity(0.35), style: StrokeStyle(lineWidth: 14, lineCap: .round, lineJoin: .round))
-                    MapPolyline(route.polyline)
-                        .stroke(Color.cyan, style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round))
-                }
+                    if let route = navService.activeRoute {
+                        MapPolyline(route.polyline)
+                            .stroke(Color.cyan.opacity(0.35), style: StrokeStyle(lineWidth: 14, lineCap: .round, lineJoin: .round))
+                        MapPolyline(route.polyline)
+                            .stroke(Color.cyan, style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round))
+                    }
 
-                if let dest = navService.selectedDestination {
-                    Annotation(dest.name, coordinate: dest.coordinate) {
-                        ZStack {
-                            Circle()
-                                .fill(.red)
-                                .frame(width: 28, height: 28)
-                                .shadow(radius: 4)
-                            Image(systemName: "flag.fill")
-                                .font(.caption.bold())
-                                .foregroundStyle(.white)
+                    if let dest = navService.selectedDestination {
+                        Annotation(dest.name, coordinate: dest.coordinate) {
+                            ZStack {
+                                Circle()
+                                    .fill(.red)
+                                    .frame(width: 28, height: 28)
+                                    .shadow(radius: 4)
+                                Image(systemName: "flag.fill")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                    }
+
+                    ForEach(navService.poiResults) { poi in
+                        Annotation(poi.name, coordinate: poi.coordinate) {
+                            Button {
+                                selectPlaceAndRoute(poi)
+                            } label: {
+                                Image(systemName: "mappin.circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(.orange)
+                                    .background(Color.black.opacity(0.6), in: Circle())
+                            }
                         }
                     }
                 }
-
-                ForEach(navService.poiResults) { poi in
-                    Annotation(poi.name, coordinate: poi.coordinate) {
-                        Button {
-                            selectPlaceAndRoute(poi)
-                        } label: {
-                            Image(systemName: "mappin.circle.fill")
-                                .font(.title2)
-                                .foregroundStyle(.orange)
-                                .background(Color.black.opacity(0.6), in: Circle())
-                        }
+                .mapStyle(.standard(elevation: .realistic, emphasis: .default, pointsOfInterest: .all, showsTraffic: true))
+                .mapControls {
+                    MapCompass()
+                    MapScaleView()
+                }
+                .onTapGesture { screenPoint in
+                    guard !navService.isNavigating else { return }
+                    if let coord = proxy.convert(screenPoint, from: .local) {
+                        handleMapTap(at: coord)
                     }
                 }
+                .ignoresSafeArea()
             }
-            .mapStyle(.standard(elevation: .realistic, emphasis: .muted, showsTraffic: true))
-            .mapControls {
-                MapCompass()
-                MapScaleView()
-            }
-            .ignoresSafeArea()
 
             // MARK: - Overlay Controls
             VStack(spacing: 0) {
@@ -596,6 +605,17 @@ struct ContentView: View {
         case .ancsOnly: return .cyan
         case .scanning, .connecting, .handshaking: return .orange
         case .disconnected, .bluetoothOff: return .red
+        }
+    }
+
+    private func handleMapTap(at coordinate: CLLocationCoordinate2D) {
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.impactOccurred()
+        showTransientBanner("Đang chọn điểm trên bản đồ...")
+        Task {
+            let place = await navService.resolveCoordinate(coordinate)
+            showTransientBanner("Đã chọn: \(place.name)")
+            selectPlaceAndRoute(place)
         }
     }
 

@@ -136,6 +136,54 @@ final class MapNavigationService: NSObject, ObservableObject {
         }
     }
 
+    /// Resolves any arbitrary tap on the map: first checks nearby Apple Maps POIs (within 40m),
+    /// then falls back to reverse-geocoding the exact Vietnamese street address.
+    func resolveCoordinate(_ coordinate: CLLocationCoordinate2D) async -> MapPlace {
+        // 1. Try matching an Apple Maps POI right where the user tapped
+        let poiRequest = MKLocalPointsOfInterestRequest(center: coordinate, radius: 40)
+        if let response = try? await MKLocalSearch(request: poiRequest).start() {
+            let tappedLoc = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+            let nearest = response.mapItems.min { a, b in
+                let da = tappedLoc.distance(from: CLLocation(latitude: a.placemark.coordinate.latitude, longitude: a.placemark.coordinate.longitude))
+                let db = tappedLoc.distance(from: CLLocation(latitude: b.placemark.coordinate.latitude, longitude: b.placemark.coordinate.longitude))
+                return da < db
+            }
+            if let item = nearest, let name = item.name, !name.isEmpty {
+                let place = MapPlace(
+                    name: name,
+                    subtitle: item.placemark.title ?? "",
+                    coordinate: item.placemark.coordinate
+                )
+                selectedDestination = place
+                return place
+            }
+        }
+
+        // 2. Fallback: reverse-geocode exact street address via CLGeocoder
+        let geocoder = CLGeocoder()
+        let loc = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        if let placemark = try? await geocoder.reverseGeocodeLocation(loc).first {
+            let title = [placemark.subThoroughfare, placemark.thoroughfare]
+                .compactMap { $0 }
+                .joined(separator: " ")
+            let fallbackName = title.isEmpty ? (placemark.name ?? "Điểm đã ghim") : title
+            let subtitle = [placemark.subLocality, placemark.locality, placemark.administrativeArea]
+                .compactMap { $0 }
+                .joined(separator: ", ")
+            let place = MapPlace(name: fallbackName, subtitle: subtitle, coordinate: coordinate)
+            selectedDestination = place
+            return place
+        }
+
+        let fallback = MapPlace(
+            name: String(format: "Điểm ghim (%.5f, %.5f)", coordinate.latitude, coordinate.longitude),
+            subtitle: "Vị trí chọn trên bản đồ",
+            coordinate: coordinate
+        )
+        selectedDestination = fallback
+        return fallback
+    }
+
     // MARK: - Route Calculation via Apple MapKit
 
     func calculateRoutes(from origin: CLLocationCoordinate2D, to destination: MapPlace) async {

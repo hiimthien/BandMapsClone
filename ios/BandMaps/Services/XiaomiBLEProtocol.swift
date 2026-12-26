@@ -34,13 +34,14 @@ enum XiaomiFrame {
         let payload: Data
     }
 
-    /// START_SESSION_REQUEST: opcode 1, version 01.00.00, max frame 0xFC00, TX window 32, timeout 10000ms
+    /// START_SESSION_REQUEST aligned with official iOS MIWBLETransmissionV2:
+    /// opcode 1, version 01.00.00, max frame 0xFC00, TX window 4 (BLE safe), timeout 6000ms (0x1770)
     static let startSessionPayload = Data([
         0x01,
         0x01, 0x03, 0x00, 0x01, 0x00, 0x00,
         0x02, 0x02, 0x00, 0x00, 0xFC,
-        0x03, 0x02, 0x00, 0x20, 0x00,
-        0x04, 0x02, 0x00, 0x10, 0x27
+        0x03, 0x02, 0x00, 0x04, 0x00,
+        0x04, 0x02, 0x00, 0x70, 0x17
     ])
 
     static func crc16arc(_ data: Data) -> UInt16 {
@@ -252,14 +253,20 @@ final class XiaomiBLEProtocol {
 
     /// Encodes a protobuf WearPacket into an 0xA5 0xA5 Data frame (channel 1, opcode 1 plain / 2 AES-CTR)
     func encodeCommandFrame(_ protobuf: Data, encrypted: Bool) -> Data {
+        encodeCommandFrameWithSeq(protobuf, encrypted: encrypted).frame
+    }
+
+    /// Encodes a protobuf WearPacket and returns both the assigned L1 `seq` and raw frame bytes for ACK tracking
+    func encodeCommandFrameWithSeq(_ protobuf: Data, encrypted: Bool) -> (seq: UInt8, frame: Data) {
         var body = protobuf
         if encrypted, let keys = sessionKeys {
             body = XiaomiCrypto.ctr(key: keys.encryptionKey, protobuf)
         }
         let payload = Data([0x01, encrypted ? 0x02 : 0x01]) + body
-        let frame = XiaomiFrame.encode(kind: XiaomiFrame.kindData, seq: txSeq, payload: payload)
+        let seq = txSeq
+        let frame = XiaomiFrame.encode(kind: XiaomiFrame.kindData, seq: seq, payload: payload)
         txSeq &+= 1
-        return frame
+        return (seq, frame)
     }
 
     /// Decodes an incoming Data frame on channel 1, decrypting with AES-128-CTR when opcode == 2

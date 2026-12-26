@@ -34,9 +34,20 @@ final class MiBandManager: NSObject, ObservableObject {
     @Published var discoveredDevices: [DiscoveredBandPeripheral] = []
     @Published var latestPayload: BandNavigationPayload = .idle
     @Published var liveMapSnapshotImage: UIImage?
+    @Published var isVelaAppReady: Bool = false
     @Published var packetsSentCount: Int = 0
     @Published var lastSyncTimestamp: Date?
     @Published var logs: [BLELogEntry] = []
+
+    /// Fired whenever Mi Band 10 is authenticated and `com.bandmaps.vela` is ready (or asks for a sync)
+    var onBandReadyForMap: (@MainActor () -> Void)?
+
+    private struct PendingL1Frame {
+        let seq: UInt8
+        let frame: Data
+        var sentAt: Date?
+        var retries: Int = 0
+    }
 
     private var centralManager: CBCentralManager!
     private var connectedPeripheral: CBPeripheral?
@@ -45,7 +56,12 @@ final class MiBandManager: NSObject, ObservableObject {
 
     private let bleProtocol = XiaomiBLEProtocol()
     private var rxBuffer: [UInt8] = []
-    private var writeQueue: [(Data, CBCharacteristic)] = []
+    private var controlWriteQueue: [(Data, CBCharacteristic)] = []
+    private var dataWriteQueue: [(Data, CBCharacteristic)] = []
+    private var pendingDataFrames: [PendingL1Frame] = []
+    private var inFlightFrames: [PendingL1Frame] = []
+    private let maxInFlightFrames = 2
+    private var ackWatchdogTask: Task<Void, Never>?
     private var sessionOpened = false
     private var liveMapImageId: Int = 0
     private var lastLiveMapPushDate: Date = .distantPast
@@ -127,10 +143,7 @@ final class MiBandManager: NSObject, ObservableObject {
 
     func connect(to device: DiscoveredBandPeripheral) {
         stopScan()
-        bleProtocol.resetSession()
-        rxBuffer.removeAll()
-        writeQueue.removeAll()
-        sessionOpened = false
+        resetTransportState()
 
         connectedPeripheral = device.peripheral
         connectedPeripheral?.delegate = self
@@ -150,12 +163,22 @@ final class MiBandManager: NSObject, ObservableObject {
         connectedPeripheral = nil
         writeCharacteristic = nil
         notifyCharacteristic = nil
-        rxBuffer.removeAll()
-        writeQueue.removeAll()
-        sessionOpened = false
-        bleProtocol.resetSession()
+        resetTransportState()
         connectionState = config.syncMode == .ancsFallback ? .ancsOnly : .disconnected
         log(.info, "Đã ngắt kết nối Mi Band 10.")
+    }
+
+    private func resetTransportState() {
+        ackWatchdogTask?.cancel()
+        ackWatchdogTask = nil
+        rxBuffer.removeAll()
+        controlWriteQueue.removeAll()
+        dataWriteQueue.removeAll()
+        pendingDataFrames.removeAll()
+        inFlightFrames.removeAll()
+        sessionOpened = false
+        isVelaAppReady = false
+        bleProtocol.resetSession()
     }
 
     // MARK: - Streaming Navigation Payload to Mi Band 10
@@ -283,7 +306,7 @@ final class MiBandManager: NSObject, ObservableObject {
         log(.tx, "Đã hẹn gửi thông báo test sau \(Int(delaySeconds)) giây — hãy khóa màn hình iPhone ngay!")
     }
 
-    /// Streams a real 212x520 Apple Maps JPEG snapshot to Mi Band 10 `com.bandmaps.vela` in Base64 JSON chunks
+    /// Streams a real 212x520 Apple Maps JPEG snapshot to Mi Band 10 `com.bandmaps.vela` in ACK-paced Base64 JSON chunks
     func pushLiveMapSnapshotIfDue(_ jpegData: Data, force: Bool = false) {
         liveMapSnapshotImage = UIImage(data: jpegData)
 
@@ -291,12 +314,15 @@ final class MiBandManager: NSObject, ObservableObject {
               let fp = bleProtocol.targetAppFingerprint else {
             return
         }
+        // Avoid piling up chunks if previous image is still streaming over BLE
+        guard pendingDataFrames.count <= 2 else { return }
+
         let now = Date()
-        guard force || now.timeIntervalSince(lastLiveMapPushDate) >= 4.5 else { return }
+        guard force || now.timeIntervalSince(lastLiveMapPushDate) >= 4.0 else { return }
         lastLiveMapPushDate = now
 
         let b64 = jpegData.base64EncodedString()
-        let chunkLen = 1100
+        let chunkLen = 640
         var slices: [String] = []
         var idx = b64.startIndex
         while idx < b64.endIndex {
@@ -317,16 +343,18 @@ final class MiBandManager: NSObject, ObservableObject {
             )
             sendCommand(cmd, encrypted: true)
         }
-        log(.tx, "→ Đã gửi ảnh Apple Maps thật (\(jpegData.count / 1024)KB, \(total) mảnh) lên Mi Band 10!")
+        log(.tx, "→ Đang truyền Apple Maps thật (\(jpegData.count / 1024)KB, \(total) mảnh, ACK-paced)...")
     }
 
-    // MARK: - BLE V2/V3 Frame Queue & Encrypted Transmission
+    // MARK: - BLE V2/V3 Frame Queue & ACK-Paced Encrypted Transmission
 
     private func sendPayloadToVelaAppIfReady(_ payload: BandNavigationPayload) {
         guard bleProtocol.isAuthenticated,
               let fp = bleProtocol.targetAppFingerprint else {
             return
         }
+        // Don't starve an ongoing image stream with high-frequency telemetry
+        if pendingDataFrames.count > 6 { return }
         do {
             let cmd = try bleProtocol.buildSendPhoneMessageCommand(
                 packageName: config.velaPackageName,
@@ -342,35 +370,101 @@ final class MiBandManager: NSObject, ObservableObject {
     }
 
     private func sendCommand(_ protobuf: Data, encrypted: Bool) {
-        let frame = bleProtocol.encodeCommandFrame(protobuf, encrypted: encrypted)
-        enqueueFrame(frame)
+        let encoded = bleProtocol.encodeCommandFrameWithSeq(protobuf, encrypted: encrypted)
+        pendingDataFrames.append(PendingL1Frame(seq: encoded.seq, frame: encoded.frame))
+        flushPendingDataFrames()
     }
 
-    private func enqueueFrame(_ frame: Data) {
+    private func enqueueControlFrame(_ frame: Data) {
+        enqueueChunks(frame, highPriority: true)
+    }
+
+    private func enqueueChunks(_ frame: Data, highPriority: Bool) {
         guard let peripheral = connectedPeripheral, let tx = writeCharacteristic else { return }
         let writeType: CBCharacteristicWriteType = tx.properties.contains(.writeWithoutResponse)
             ? .withoutResponse
             : .withResponse
-        let chunkSize = max(20, peripheral.maximumWriteValueLength(for: writeType))
+        let chunkSize = max(20, min(182, peripheral.maximumWriteValueLength(for: writeType)))
         var offset = 0
         while offset < frame.count {
             let end = min(offset + chunkSize, frame.count)
-            writeQueue.append((frame.subdata(in: offset..<end), tx))
+            let piece = (frame.subdata(in: offset..<end), tx)
+            if highPriority {
+                controlWriteQueue.append(piece)
+            } else {
+                dataWriteQueue.append(piece)
+            }
             offset = end
         }
         pumpWriteQueue()
     }
 
+    private func flushPendingDataFrames() {
+        while inFlightFrames.count < maxInFlightFrames && !pendingDataFrames.isEmpty {
+            var next = pendingDataFrames.removeFirst()
+            next.sentAt = Date()
+            inFlightFrames.append(next)
+            enqueueChunks(next.frame, highPriority: false)
+        }
+        scheduleAckWatchdogIfNeeded()
+    }
+
+    private func handleIncomingAck(seq: UInt8) {
+        if let idx = inFlightFrames.firstIndex(where: { $0.seq == seq }) {
+            inFlightFrames.removeSubrange(0...idx)
+        } else if !inFlightFrames.isEmpty {
+            // Handle cumulative or out-of-order ACK gracefully
+            inFlightFrames.removeFirst()
+        }
+        flushPendingDataFrames()
+    }
+
+    private func handleIncomingNack(seq: UInt8) {
+        if let idx = inFlightFrames.firstIndex(where: { $0.seq == seq }) {
+            if inFlightFrames[idx].retries < 2 {
+                inFlightFrames[idx].retries += 1
+                inFlightFrames[idx].sentAt = Date()
+                enqueueChunks(inFlightFrames[idx].frame, highPriority: false)
+            } else {
+                inFlightFrames.remove(at: idx)
+                flushPendingDataFrames()
+            }
+        }
+    }
+
+    private func scheduleAckWatchdogIfNeeded() {
+        ackWatchdogTask?.cancel()
+        guard !inFlightFrames.isEmpty else {
+            ackWatchdogTask = nil
+            return
+        }
+        ackWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard let self, !Task.isCancelled, !self.inFlightFrames.isEmpty else { return }
+            if self.inFlightFrames[0].retries < 1 {
+                self.inFlightFrames[0].retries += 1
+                self.inFlightFrames[0].sentAt = Date()
+                self.enqueueChunks(self.inFlightFrames[0].frame, highPriority: false)
+                self.scheduleAckWatchdogIfNeeded()
+            } else {
+                // Advance window so queue never stalls if an ACK was lost
+                self.inFlightFrames.removeFirst()
+                self.flushPendingDataFrames()
+            }
+        }
+    }
+
     private func pumpWriteQueue() {
         guard let peripheral = connectedPeripheral else { return }
-        while !writeQueue.isEmpty {
-            let (chunk, tx) = writeQueue[0]
+        while !controlWriteQueue.isEmpty || !dataWriteQueue.isEmpty {
+            let isCtrl = !controlWriteQueue.isEmpty
+            let (chunk, tx) = isCtrl ? controlWriteQueue[0] : dataWriteQueue[0]
             if tx.properties.contains(.writeWithoutResponse) {
                 guard peripheral.canSendWriteWithoutResponse else { return }
-                writeQueue.removeFirst()
+                if isCtrl { controlWriteQueue.removeFirst() } else { dataWriteQueue.removeFirst() }
                 peripheral.writeValue(chunk, for: tx, type: .withoutResponse)
             } else {
-                writeQueue.removeFirst()
+                if isCtrl { controlWriteQueue.removeFirst() } else { dataWriteQueue.removeFirst() }
                 peripheral.writeValue(chunk, for: tx, type: .withResponse)
             }
         }
@@ -391,17 +485,18 @@ final class MiBandManager: NSObject, ObservableObject {
                 }
 
             case XiaomiFrame.kindData:
-                // Always ACK every received data packet immediately
-                enqueueFrame(bleProtocol.buildAckFrame(for: packet.seq))
+                // Always ACK every received data packet immediately on high-priority control queue
+                enqueueControlFrame(bleProtocol.buildAckFrame(for: packet.seq))
                 if let body = bleProtocol.decodeCommandPayload(from: packet) {
                     handleWearPacket(body)
                 }
 
             case XiaomiFrame.kindAck:
-                break
+                handleIncomingAck(seq: packet.seq)
 
             case XiaomiFrame.kindNack:
-                log(.warning, "← NACK seq=\(packet.seq)")
+                log(.warning, "← NACK seq=\(packet.seq), đang gửi lại...")
+                handleIncomingNack(seq: packet.seq)
 
             default:
                 break
@@ -478,6 +573,7 @@ final class MiBandManager: NSObject, ObservableObject {
             log(.rx, "Tìm thấy \(apps.count) QuickApp trên Mi Band 10.")
             if let match = apps.first(where: { $0.packageName == config.velaPackageName }) {
                 bleProtocol.targetAppFingerprint = match.fingerprint
+                isVelaAppReady = true
                 log(.info, "Khớp \(match.appName) (\(match.packageName))! Đang mở bản đồ trên Mi Band 10...")
                 // 1. Announce phone companion app CONNECTED
                 sendCommand(
@@ -496,15 +592,29 @@ final class MiBandManager: NSObject, ObservableObject {
                     ),
                     encrypted: true
                 )
-                // 3. Push current navigation state immediately
-                sendPayloadToVelaAppIfReady(latestPayload)
+                // 3. Give QuickApp ~1.0s to open interconnect, then re-announce CONNECTED + push real Apple Maps!
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard let self, self.isVelaAppReady, let fp = self.bleProtocol.targetAppFingerprint else { return }
+                    self.sendCommand(
+                        self.bleProtocol.buildSyncPhoneAppStatusCommand(
+                            packageName: self.config.velaPackageName,
+                            fingerprint: fp,
+                            connected: true
+                        ),
+                        encrypted: true
+                    )
+                    self.sendPayloadToVelaAppIfReady(self.latestPayload)
+                    self.onBandReadyForMap?()
+                }
             } else {
                 let names = apps.map { $0.packageName }.joined(separator: ", ")
                 log(.warning, "Chưa thấy \(config.velaPackageName) trên đồng hồ (đang có: \(names.isEmpty ? "trống" : names)).")
             }
 
-        case (20, 6): // Band asks phone app connection status
+        case (20, 6): // Band QuickApp opened interconnect & asks phone app connection status!
             if let fp = bleProtocol.targetAppFingerprint {
+                log(.rx, "← Mi Band 10 đã mở BandMaps! Đang gửi bản đồ thật ngay...")
                 sendCommand(
                     bleProtocol.buildSyncPhoneAppStatusCommand(
                         packageName: config.velaPackageName,
@@ -513,7 +623,14 @@ final class MiBandManager: NSObject, ObservableObject {
                     ),
                     encrypted: true
                 )
+                sendPayloadToVelaAppIfReady(latestPayload)
+                onBandReadyForMap?()
             }
+
+        case (20, 9): // SEND_WEAR_MESSAGE: QuickApp sent a sync request ping
+            log(.rx, "← Mi Band 10 yêu cầu làm mới bản đồ.")
+            sendPayloadToVelaAppIfReady(latestPayload)
+            onBandReadyForMap?()
 
         default:
             log(.rx, "← WearPacket \(type)/\(subtype) (status=\(status), \(body.count)B)")
@@ -710,10 +827,7 @@ extension MiBandManager: CBCentralManagerDelegate {
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         Task { @MainActor in
             self.log(.warning, "Mất kết nối BLE với Mi Band 10.")
-            self.bleProtocol.resetSession()
-            self.rxBuffer.removeAll()
-            self.writeQueue.removeAll()
-            self.sessionOpened = false
+            self.resetTransportState()
             self.writeCharacteristic = nil
             self.notifyCharacteristic = nil
             self.connectionState = self.config.syncMode == .ancsFallback ? .ancsOnly : .disconnected
@@ -773,7 +887,7 @@ extension MiBandManager: CBPeripheralDelegate {
                self.writeCharacteristic != nil,
                self.config.isAuthKeyValid {
                 let sessionFrame = self.bleProtocol.buildSessionConfigFrame()
-                self.enqueueFrame(sessionFrame)
+                self.enqueueControlFrame(sessionFrame)
                 self.log(.tx, "→ SessionConfig (0xA5A5, \(sessionFrame.count)B) qua 005F...")
             }
         }

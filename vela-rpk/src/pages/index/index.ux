@@ -1,8 +1,8 @@
 <template>
   <div class="page">
-    <!-- Full-Screen 212x520 Real Apple Maps (streamed from iPhone) OR Zoomed-Out Neighborhood Map -->
-    <stack class="full-stack" onclick="toggleDemoMode">
-      <!-- Layer 1: Full-bleed 212x520 Map Image (live Apple Maps JPEG when synced, else zoomed-out map) -->
+    <!-- Full-Screen 212x520 Real Apple Maps (streamed live from iPhone) -->
+    <stack class="full-stack" onclick="onScreenTap">
+      <!-- Layer 1: Full-bleed 212x520 Map Image (live Apple Maps JPEG from iPhone) -->
       <image class="full-map-img" src="{{ activeMapSrc }}"></image>
 
       <!-- Layer 2: Slim Floating Top & Bottom HUD Pills (leaves >75% pure map!) -->
@@ -25,7 +25,7 @@
           </div>
         </div>
 
-        <!-- Compact Bottom Speed + ETA Pill -->
+        <!-- Compact Bottom Speed + ETA / Live Status Pill -->
         <div class="bottom-hud" style="background-color: {{ bottomHudBg }}; border-color: {{ accentColor }}">
           <div class="speed-group">
             <text class="speed-val" style="color: {{ speedColor }}">{{ currentSpeed }}</text>
@@ -35,7 +35,7 @@
             <text class="eta-val">{{ etaMinutes }}p</text>
             <text class="rem-val">{{ remainingLabel }}</text>
           </div>
-          <text class="demo-hint" if="{{ !isActive }}">DEMO</text>
+          <text class="status-badge" style="color: {{ statusBadgeColor }}" if="{{ !isActive }}">{{ statusBadgeText }}</text>
         </div>
       </div>
     </stack>
@@ -45,47 +45,55 @@
 <script>
 import interconnect from '@system.interconnect'
 import vibrator from '@system.vibrator'
+import brightness from '@system.brightness'
 import file from '@system.file'
 
 const VALID_DIRS = ['S', 'L', 'R', 'SL', 'SR', 'HL', 'HR', 'U', 'RB', 'M', 'F']
-const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+const B64_LOOKUP = new Int16Array(128)
+;(function initB64() {
+  for (let i = 0; i < 128; i++) B64_LOOKUP[i] = -1
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  for (let i = 0; i < chars.length; i++) B64_LOOKUP[chars.charCodeAt(i)] = i
+})()
 
 function decodeBase64ToUint8Array(b64) {
-  const clean = b64.replace(/[^A-Za-z0-9+/=]/g, '')
-  const len = clean.length
+  const len = b64.length
   let pad = 0
-  if (clean.endsWith('==')) pad = 2
-  else if (clean.endsWith('=')) pad = 1
-  const out = new Uint8Array(((len * 3) >> 2) - pad)
+  if (len >= 2 && b64.charCodeAt(len - 1) === 61) pad++
+  if (len >= 2 && b64.charCodeAt(len - 2) === 61) pad++
+  const outLen = ((len * 3) >> 2) - pad
+  const out = new Uint8Array(outLen)
   let o = 0
   for (let i = 0; i < len; i += 4) {
-    const a = B64_CHARS.indexOf(clean[i])
-    const b = B64_CHARS.indexOf(clean[i + 1])
-    const c = B64_CHARS.indexOf(clean[i + 2])
-    const d = B64_CHARS.indexOf(clean[i + 3])
-    const n = (a << 18) | (b << 12) | ((c & 63) << 6) | (d & 63)
-    if (o < out.length) out[o++] = (n >> 16) & 255
-    if (o < out.length) out[o++] = (n >> 8) & 255
-    if (o < out.length) out[o++] = n & 255
+    const a = B64_LOOKUP[b64.charCodeAt(i) & 127]
+    const b = B64_LOOKUP[b64.charCodeAt(i + 1) & 127]
+    const c = B64_LOOKUP[b64.charCodeAt(i + 2) & 127]
+    const d = B64_LOOKUP[b64.charCodeAt(i + 3) & 127]
+    const n = (a << 18) | (b << 12) | ((c > 0 ? c : 0) << 6) | (d > 0 ? d : 0)
+    if (o < outLen) out[o++] = (n >> 16) & 255
+    if (o < outLen) out[o++] = (n >> 8) & 255
+    if (o < outLen) out[o++] = n & 255
   }
   return out
 }
 
 export default {
   private: {
-    clockText: '22:45',
+    clockText: '23:00',
     isActive: false,
     dir: 'S',
     distanceMeters: 0,
     remainingMeters: 0,
     etaMinutes: 0,
-    roadName: 'BandMaps',
+    roadName: 'Đang chờ iPhone...',
     currentSpeed: 0,
     speedLimit: 50,
     alertLevel: 0,
     liveMapUri: '',
     liveSlot: 0,
-    demoRunning: false
+    liveFramesCount: 0,
+    rxProgressText: '',
+    phoneConnected: false
   },
 
   computed: {
@@ -119,13 +127,24 @@ export default {
       return this.alertLevel === 3 ? '#FF453A' : '#FFFFFF'
     },
     distanceLabel() {
-      if (!this.isActive) return 'Sẵn sàng'
+      if (!this.isActive) {
+        return this.liveFramesCount > 0 ? 'Bản đồ thật' : 'Sẵn sàng'
+      }
       if (this.distanceMeters < 1000) return `${this.distanceMeters} m`
       return `${(this.distanceMeters / 1000).toFixed(1)} km`
     },
     remainingLabel() {
       if (this.remainingMeters < 1000) return `${this.remainingMeters}m`
       return `${(this.remainingMeters / 1000).toFixed(1)}km`
+    },
+    statusBadgeText() {
+      if (this.rxProgressText) return this.rxProgressText
+      if (this.liveFramesCount > 0) return 'LIVE'
+      return this.phoneConnected ? 'SYNC' : 'WAIT'
+    },
+    statusBadgeColor() {
+      if (this.liveFramesCount > 0) return '#30D158'
+      return this.phoneConnected ? '#24B2FF' : '#9CA3AF'
     }
   },
 
@@ -134,33 +153,84 @@ export default {
     this.imgId = -1
     this.imgTotal = 0
     this.imgReceived = 0
+    this.keepAwake(true)
     this.updateClock()
-    this.clockTimer = setInterval(() => this.updateClock(), 15000)
+    this.clockTimer = setInterval(() => {
+      this.updateClock()
+      this.keepAwake(true)
+    }, 15000)
     this.setupInterconnect()
+  },
+
+  onShow() {
+    this.keepAwake(true)
+    this.requestSyncFromPhone()
   },
 
   onDestroy() {
     if (this.clockTimer) clearInterval(this.clockTimer)
-    if (this.demoTimer) clearInterval(this.demoTimer)
+    this.keepAwake(false)
+  },
+
+  keepAwake(enabled) {
+    try {
+      brightness.setKeepScreenOn({ keepScreenOn: enabled })
+    } catch (e) {}
   },
 
   setupInterconnect() {
     try {
       this.conn = interconnect.instance()
       this.conn.onmessage = (event) => {
+        this.phoneConnected = true
+        this.keepAwake(true)
         try {
-          const raw = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
+          const payloadStr = event && typeof event.data !== 'undefined' ? event.data : event
+          const raw = typeof payloadStr === 'string' ? JSON.parse(payloadStr) : payloadStr
           if (raw && raw.img === 1) {
             this.handleLiveMapChunk(raw)
-          } else {
+          } else if (raw) {
             this.applyPayload(raw)
           }
         } catch (parseErr) {}
       }
       this.conn.onopen = () => {
-        if (!this.isActive) this.roadName = 'Đã nối iPhone'
+        this.phoneConnected = true
+        if (!this.isActive && this.liveFramesCount === 0) {
+          this.roadName = 'Đã nối iPhone'
+        }
+        this.requestSyncFromPhone()
+      }
+      this.conn.onclose = () => {
+        this.phoneConnected = false
+      }
+      if (this.conn.getReadyState) {
+        this.conn.getReadyState({
+          success: (res) => {
+            if (res && res.status === 1) {
+              this.phoneConnected = true
+              this.requestSyncFromPhone()
+            }
+          }
+        })
       }
     } catch (err) {}
+  },
+
+  requestSyncFromPhone() {
+    try {
+      if (this.conn && this.conn.send) {
+        this.conn.send({
+          data: JSON.stringify({ req: 'sync' })
+        })
+      }
+    } catch (e) {}
+  },
+
+  onScreenTap() {
+    // Keep display continuously on and ask iPhone for an immediate fresh map snapshot
+    this.keepAwake(true)
+    this.requestSyncFromPhone()
   },
 
   handleLiveMapChunk(pkt) {
@@ -175,6 +245,9 @@ export default {
     if (!this.imgChunks[pkt.i]) {
       this.imgChunks[pkt.i] = pkt.d
       this.imgReceived++
+      if (this.liveFramesCount === 0) {
+        this.rxProgressText = `${this.imgReceived}/${this.imgTotal}`
+      }
     }
     if (this.imgReceived === this.imgTotal) {
       const fullB64 = this.imgChunks.join('')
@@ -187,24 +260,34 @@ export default {
         file.writeArrayBuffer({
           uri: targetUri,
           buffer: bytes,
+          position: 0,
+          append: false,
           success: () => {
             this.liveSlot = nextSlot
             this.liveMapUri = targetUri
+            this.liveFramesCount++
+            this.rxProgressText = ''
             try { file.delete({ uri: oldUri }) } catch (e) {}
+          },
+          fail: (msg, code) => {
+            this.rxProgressText = `E${code || ''}`
           }
         })
-      } catch (e) {}
+      } catch (e) {
+        this.rxProgressText = 'DEC'
+      }
     }
   },
 
   applyPayload(p) {
     if (!p) return
+    this.phoneConnected = true
     this.isActive = p.act === 1
     this.dir = p.dir || 'S'
     this.distanceMeters = p.dist || 0
     this.remainingMeters = p.rem || 0
     this.etaMinutes = p.eta || 0
-    this.roadName = p.road || 'Tiếp tục đi thẳng'
+    if (p.road) this.roadName = p.road
     this.currentSpeed = p.spd || 0
     this.speedLimit = p.lim || 0
     this.alertLevel = p.alrt || 0
@@ -215,32 +298,6 @@ export default {
     try {
       vibrator.vibrate({ mode: pattern >= 3 ? 'long' : 'short' })
     } catch (e) {}
-  },
-
-  toggleDemoMode() {
-    if (this.demoRunning) {
-      clearInterval(this.demoTimer)
-      this.demoRunning = false
-      this.isActive = false
-      this.alertLevel = 0
-      this.dir = 'S'
-      this.liveMapUri = ''
-      this.roadName = 'BandMaps'
-      return
-    }
-    this.demoRunning = true
-    this.liveMapUri = ''
-    const frames = [
-      { act: 1, dir: 'R', dist: 160, rem: 1800, eta: 6, road: 'Đường Số 1', spd: 42, lim: 50, alrt: 0, vib: 0 },
-      { act: 1, dir: 'SR', dist: 85, rem: 1200, eta: 4, road: 'Đ. Lê Lợi', spd: 48, lim: 50, alrt: 1, vib: 1 },
-      { act: 1, dir: 'L', dist: 30, rem: 420, eta: 2, road: 'Đ. Nguyễn Huệ', spd: 58, lim: 50, alrt: 3, vib: 3 }
-    ]
-    let step = 0
-    this.applyPayload(frames[0])
-    this.demoTimer = setInterval(() => {
-      step = (step + 1) % frames.length
-      this.applyPayload(frames[step])
-    }, 2400)
   },
 
   updateClock() {
@@ -341,7 +398,7 @@ export default {
 }
 
 .dist-text {
-  font-size: 19px;
+  font-size: 18px;
   font-weight: bold;
   color: #FFFFFF;
   lines: 1;
@@ -399,9 +456,8 @@ export default {
   color: #9CA3AF;
 }
 
-.demo-hint {
+.status-badge {
   font-size: 10px;
   font-weight: bold;
-  color: #24B2FF;
 }
 </style>

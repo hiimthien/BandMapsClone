@@ -120,7 +120,7 @@ struct MiniMapRenderer {
             arrow.fill()
         }
 
-        return composed.jpegData(compressionQuality: 0.42)
+        return composed.jpegData(compressionQuality: 0.34)
     }
 
     /// Projects geographic coordinates around `userLocation` rotated by `headingDegrees` (heading-up)

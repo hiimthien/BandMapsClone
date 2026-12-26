@@ -206,6 +206,20 @@ struct ContentView: View {
             voiceService.isMuted = !bandManager.config.voiceGuidanceEnabled
             locationManager.requestPermissions()
             locationManager.startUpdating(backgroundEnabled: false)
+            bandManager.onBandReadyForMap = {
+                pushCurrentMapAndTelemetry(force: true)
+            }
+        }
+        .task(id: bandManager.isVelaAppReady) {
+            UIApplication.shared.isIdleTimerDisabled = bandManager.isVelaAppReady
+            guard bandManager.isVelaAppReady else { return }
+            // Continuously mirror real Apple Maps 212x520 + telemetry to Mi Band 10 every 4.5s (even while browsing!)
+            pushCurrentMapAndTelemetry(force: true)
+            while !Task.isCancelled && bandManager.isVelaAppReady {
+                try? await Task.sleep(nanoseconds: 4_500_000_000)
+                guard !Task.isCancelled && bandManager.isVelaAppReady else { break }
+                pushCurrentMapAndTelemetry(force: false)
+            }
         }
         .onChange(of: locationManager.currentLocation) { _, newLoc in
             guard let loc = newLoc else { return }
@@ -664,6 +678,7 @@ struct ContentView: View {
                 withAnimation {
                     cameraPosition = .rect(padded)
                 }
+                pushCurrentMapAndTelemetry(force: true)
             }
         }
     }
@@ -821,24 +836,81 @@ struct ContentView: View {
         )
 
         // 7. Capture & stream real live Apple Maps 212x520 JPEG snapshot every ~4.5s to Mi Band 10!
+        captureAndStreamLiveMap(
+            coordinate: location.coordinate,
+            heading: locationManager.headingDegrees,
+            force: false
+        )
+    }
+
+    private func pushCurrentMapAndTelemetry(force: Bool) {
+        let coord = locationManager.currentLocation?.coordinate
+            ?? navService.activeRouteCoordinates.first
+            ?? CLLocationCoordinate2D(latitude: 10.7769, longitude: 106.7009)
+        let heading = locationManager.headingDegrees
+
+        if navService.isNavigating {
+            let model = bandManager.config.bandModel
+            let projected = MiniMapRenderer.projectRoute(
+                polyline: navService.activeRoute?.polyline,
+                userLocation: coord,
+                headingDegrees: heading,
+                nextTurnCoordinate: navService.nextTurnCoordinate(),
+                canvasWidth: model.screenWidthPx,
+                canvasHeight: model.miniMapHeightPx,
+                viewRadiusMeters: Double(bandManager.config.miniMapZoomMeters)
+            )
+            bandManager.pushNavigationUpdate(
+                isActive: true,
+                maneuver: navService.currentManeuver,
+                nextAfterManeuver: navService.nextAfterManeuver,
+                routeProgressPercent: navService.routeProgressPercent,
+                distanceToTurnMeters: navService.distanceToNextTurnMeters,
+                remainingDistanceMeters: navService.remainingDistanceMeters,
+                remainingSeconds: navService.remainingTimeSeconds,
+                roadName: navService.nextRoadName.isEmpty ? navService.nextInstruction : navService.nextRoadName,
+                currentSpeedKmh: locationManager.speedKmh,
+                speedLimitKmh: effectiveSpeedLimit,
+                miniMapPoints: projected.points,
+                nextTurnPoint: projected.nextTurnPoint
+            )
+        } else {
+            let label = navService.selectedDestination?.name ?? "Vị trí hiện tại"
+            bandManager.pushNavigationUpdate(
+                isActive: false,
+                maneuver: .straight,
+                nextAfterManeuver: nil,
+                routeProgressPercent: 0,
+                distanceToTurnMeters: 0,
+                remainingDistanceMeters: navService.activeRoute?.distance ?? 0,
+                remainingSeconds: navService.activeRoute?.expectedTravelTime ?? 0,
+                roadName: label,
+                currentSpeedKmh: locationManager.speedKmh,
+                speedLimitKmh: effectiveSpeedLimit,
+                miniMapPoints: [],
+                nextTurnPoint: nil
+            )
+        }
+
+        captureAndStreamLiveMap(coordinate: coord, heading: heading, force: force)
+    }
+
+    private func captureAndStreamLiveMap(coordinate: CLLocationCoordinate2D, heading: Double, force: Bool) {
         let now = Date()
-        if now.timeIntervalSince(lastSnapshotTime) >= 4.5 {
-            lastSnapshotTime = now
-            let poly = navService.activeRoute?.polyline
-            let coord = location.coordinate
-            let heading = locationManager.headingDegrees
-            let turnCoord = navService.nextTurnCoordinate()
-            let zoomM = Double(bandManager.config.miniMapZoomMeters)
-            Task {
-                if let jpeg = await MiniMapRenderer.renderLiveAppleMapJPEG(
-                    polyline: poly,
-                    userLocation: coord,
-                    headingDegrees: heading,
-                    nextTurnCoordinate: turnCoord,
-                    zoomMeters: max(320, zoomM)
-                ) {
-                    bandManager.pushLiveMapSnapshotIfDue(jpeg)
-                }
+        guard force || now.timeIntervalSince(lastSnapshotTime) >= 4.0 else { return }
+        lastSnapshotTime = now
+        let poly = navService.activeRoute?.polyline
+        let turnCoord = navService.nextTurnCoordinate()
+        let zoomM = Double(bandManager.config.miniMapZoomMeters)
+        Task {
+            if let jpeg = await MiniMapRenderer.renderLiveAppleMapJPEG(
+                polyline: poly,
+                userLocation: coordinate,
+                headingDegrees: heading,
+                nextTurnCoordinate: turnCoord,
+                zoomMeters: max(320, zoomM)
+            ) {
+                bandManager.pushLiveMapSnapshotIfDue(jpeg, force: force)
             }
         }
     }

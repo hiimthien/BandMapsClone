@@ -350,6 +350,18 @@ struct ContentView: View {
                         Text(MapNavigationService.formatDistance(navService.distanceToNextTurnMeters))
                             .font(.system(size: 26, weight: .heavy, design: .rounded))
                             .foregroundStyle(.white)
+                        if let exitNum = navService.roundaboutExitNumber {
+                            Text("LỐI RA \(exitNum)")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.orange, in: Capsule())
+                                .foregroundStyle(.white)
+                        } else if navService.currentManeuver != .straight {
+                            Text(navService.currentManeuver.shortVietnameseLabel)
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.cyan)
+                        }
                         if locationManager.isSimulating {
                             Text("MÔ PHỎNG")
                                 .font(.caption2.bold())
@@ -787,10 +799,11 @@ struct ContentView: View {
             }
         }
 
-        // 3. Vietnamese Voice Guidance (300m / 100m / 30m + overspeed alerts)
+        // 3. Vietnamese Voice Guidance (300m / 100m / 30m + roundabout exit + overspeed alerts)
         voiceService.evaluateTurnAnnouncement(
             stepIndex: navService.currentStepIndex,
             maneuver: navService.currentManeuver,
+            roundaboutExit: navService.roundaboutExitNumber,
             distanceMeters: navService.distanceToNextTurnMeters,
             roadName: navService.nextRoadName
         )
@@ -835,6 +848,7 @@ struct ContentView: View {
         bandManager.pushNavigationUpdate(
             isActive: true,
             maneuver: navService.currentManeuver,
+            roundaboutExit: navService.roundaboutExitNumber,
             nextAfterManeuver: navService.nextAfterManeuver,
             routeProgressPercent: navService.routeProgressPercent,
             distanceToTurnMeters: navService.distanceToNextTurnMeters,
@@ -875,6 +889,7 @@ struct ContentView: View {
             bandManager.pushNavigationUpdate(
                 isActive: true,
                 maneuver: navService.currentManeuver,
+                roundaboutExit: navService.roundaboutExitNumber,
                 nextAfterManeuver: navService.nextAfterManeuver,
                 routeProgressPercent: navService.routeProgressPercent,
                 distanceToTurnMeters: navService.distanceToNextTurnMeters,
@@ -931,7 +946,12 @@ struct ContentView: View {
 
         let poly = navService.activeRoute?.polyline
         let turnCoord = navService.nextTurnCoordinate()
-        let zoomM = Double(bandManager.config.miniMapZoomMeters)
+        // Auto-zoom closer (210m) when approaching a roundabout or complex 5/6-way intersection so every branch is crystal clear!
+        let approachingComplexTurn = navService.isNavigating &&
+            (navService.currentManeuver == .roundabout || navService.distanceToNextTurnMeters <= 140)
+        let zoomM = approachingComplexTurn
+            ? 210.0
+            : max(320, Double(bandManager.config.miniMapZoomMeters))
         Task {
             defer { isRenderingSnapshot = false }
             if let jpeg = await MiniMapRenderer.renderLiveAppleMapJPEG(
@@ -939,7 +959,7 @@ struct ContentView: View {
                 userLocation: coordinate,
                 headingDegrees: heading,
                 nextTurnCoordinate: turnCoord,
-                zoomMeters: max(320, zoomM)
+                zoomMeters: zoomM
             ) {
                 bandManager.pushLiveMapSnapshotIfDue(jpeg, force: force)
             }

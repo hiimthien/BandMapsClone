@@ -67,37 +67,94 @@ enum ManeuverType: String, Codable, CaseIterable {
 
     static func infer(from instruction: String) -> ManeuverType {
         let lower = instruction.lowercased()
-        if lower.contains("đến") || lower.contains("arrive") || lower.contains("destination") {
+        if lower.contains("đến nơi") || lower.contains("đích") || lower.contains("arrive") || lower.contains("destination") {
             return .arrive
         }
-        if lower.contains("quay đầu") || lower.contains("u-turn") || lower.contains("u turn") {
-            return .uTurn
-        }
-        if lower.contains("vòng xuyến") || lower.contains("bùng binh") || lower.contains("roundabout") {
+        if lower.contains("vòng xuyến") || lower.contains("bùng binh") || lower.contains("vòng xoay") ||
+            lower.contains("roundabout") || lower.contains("rotary") || lower.contains("traffic circle") ||
+            lower.contains("lối ra thứ") {
             return .roundabout
         }
-        if lower.contains("nhập làn") || lower.contains("merge") {
+        if lower.contains("quay đầu") || lower.contains("quay lại") || lower.contains("u-turn") || lower.contains("u turn") {
+            return .uTurn
+        }
+        if lower.contains("nhập làn") || lower.contains("hòa vào") || lower.contains("merge") {
             return .merge
         }
-        if lower.contains("ngoặt trái") || lower.contains("sharp left") {
+        if lower.contains("ngoặt trái") || lower.contains("gắt trái") || lower.contains("sharp left") {
             return .sharpLeft
         }
-        if lower.contains("chếch trái") || lower.contains("slight left") || lower.contains("keep left") {
+        if lower.contains("chếch trái") || lower.contains("nhẹ trái") || lower.contains("bám trái") ||
+            lower.contains("giữ làn trái") || lower.contains("bên trái") ||
+            lower.contains("slight left") || lower.contains("keep left") || lower.contains("bear left") {
             return .slightLeft
         }
-        if lower.contains("trái") || lower.contains("left") {
+        if lower.contains("rẽ trái") || lower.contains("quẹo trái") || lower.contains("turn left") || lower.contains("trái") || lower.contains("left") {
             return .turnLeft
         }
-        if lower.contains("ngoặt phải") || lower.contains("sharp right") {
+        if lower.contains("ngoặt phải") || lower.contains("gắt phải") || lower.contains("sharp right") {
             return .sharpRight
         }
-        if lower.contains("chếch phải") || lower.contains("slight right") || lower.contains("keep right") {
+        if lower.contains("chếch phải") || lower.contains("nhẹ phải") || lower.contains("bám phải") ||
+            lower.contains("giữ làn phải") || lower.contains("bên phải") ||
+            lower.contains("slight right") || lower.contains("keep right") || lower.contains("bear right") {
             return .slightRight
         }
-        if lower.contains("phải") || lower.contains("right") {
+        if lower.contains("rẽ phải") || lower.contains("quẹo phải") || lower.contains("turn right") || lower.contains("phải") || lower.contains("right") {
             return .turnRight
         }
         return .straight
+    }
+
+    /// Infers exact turn sharpness from signed geometric turn angle (-180...180 degrees, + = right, - = left)
+    /// Crucial for Vietnam 5-way / 6-way intersections (Ngã 5 / Ngã 6) where branches split at 35° or 130°!
+    static func infer(fromTurnAngleDegrees delta: Double) -> ManeuverType {
+        let absDelta = abs(delta)
+        if absDelta < 22 { return .straight }
+        if absDelta > 160 { return .uTurn }
+        if delta > 0 {
+            if absDelta < 58 { return .slightRight }
+            if absDelta < 122 { return .turnRight }
+            return .sharpRight
+        } else {
+            if absDelta < 58 { return .slightLeft }
+            if absDelta < 122 { return .turnLeft }
+            return .sharpLeft
+        }
+    }
+
+    /// Extracts roundabout exit number (1...8) from Vietnamese or English Apple Maps instructions
+    /// e.g. "Tại vòng xuyến, đi theo lối ra thứ 3 vào CMT8" or "take the 3rd exit"
+    static func extractRoundaboutExit(from instruction: String) -> Int? {
+        let lower = instruction.lowercased()
+        let patterns = [
+            "lối ra thứ\\s*(\\d+)",
+            "ra thứ\\s*(\\d+)",
+            "nhánh thứ\\s*(\\d+)",
+            "(\\d+)(?:st|nd|rd|th)\\s+exit",
+            "exit\\s*(\\d+)"
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+               match.numberOfRanges >= 2,
+               let range = Range(match.range(at: 1), in: lower),
+               let num = Int(lower[range]), num >= 1, num <= 10 {
+                return num
+            }
+        }
+        let wordMap: [(String, Int)] = [
+            ("đầu tiên", 1), ("thứ nhất", 1), ("first exit", 1),
+            ("thứ hai", 2), ("second exit", 2),
+            ("thứ ba", 3), ("third exit", 3),
+            ("thứ tư", 4), ("fourth exit", 4),
+            ("thứ năm", 5), ("fifth exit", 5),
+            ("thứ sáu", 6), ("sixth exit", 6)
+        ]
+        for (word, num) in wordMap where lower.contains(word) {
+            return num
+        }
+        return nil
     }
 }
 
@@ -230,6 +287,8 @@ struct BandNavigationPayload: Codable, Equatable {
     let prg: Int
     /// High-contrast outdoor sunlight mode (0 = dark AMOLED, 1 = sunlight high-contrast)
     let sun: Int
+    /// Roundabout exit number (1...8, or 0 if not a roundabout)
+    let ex: Int?
 
     static let idle = BandNavigationPayload(
         v: 1,
@@ -248,6 +307,7 @@ struct BandNavigationPayload: Codable, Equatable {
         turnPt: nil,
         ndir: nil,
         prg: 0,
-        sun: 0
+        sun: 0,
+        ex: nil
     )
 }

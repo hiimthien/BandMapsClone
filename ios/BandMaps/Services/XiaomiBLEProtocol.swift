@@ -440,7 +440,7 @@ final class XiaomiBLEProtocol {
         return cmd.data
     }
 
-    /// Compact over-the-air telemetry payload (~95 bytes, fits inside 1 single BLE MTU write!)
+    /// Compact over-the-air telemetry payload (~100 bytes, fits inside 1 single BLE MTU write!)
     private struct WireBandTelemetry: Encodable {
         let act: Int
         let dir: String
@@ -452,9 +452,10 @@ final class XiaomiBLEProtocol {
         let lim: Int
         let alrt: Int
         let vib: Int
+        let ex: Int?
     }
 
-    /// 20/8: SEND_PHONE_MESSAGE — delivers ultra-lean JSON telemetry (~95B, 1 BLE packet!) to `interconnect.onmessage`
+    /// 20/8: SEND_PHONE_MESSAGE — delivers ultra-lean JSON telemetry (~100B, 1 BLE packet!) to `interconnect.onmessage`
     func buildSendPhoneMessageCommand(packageName: String, fingerprint: Data, payload: BandNavigationPayload) throws -> Data {
         let lean = WireBandTelemetry(
             act: payload.act,
@@ -466,7 +467,8 @@ final class XiaomiBLEProtocol {
             spd: payload.spd,
             lim: payload.lim,
             alrt: payload.alrt,
-            vib: payload.vib
+            vib: payload.vib,
+            ex: payload.ex
         )
         let jsonData = try JSONEncoder().encode(lean)
         return buildSendRawPhoneMessageCommand(packageName: packageName, fingerprint: fingerprint, content: jsonData)

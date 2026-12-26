@@ -113,6 +113,7 @@ export default {
     currentSpeed: 0,
     speedLimit: 50,
     alertLevel: 0,
+    exitNumber: 0,
     liveMapUri: '',
     liveSlot: 0,
     liveFramesCount: 0,
@@ -159,6 +160,9 @@ export default {
     },
     turnActionLabel() {
       if (this.alertLevel === 3) return 'QUÁ TỐC ĐỘ!'
+      if (this.safeDir === 'RB' && this.exitNumber > 0) {
+        return `VÒNG XOAY • LỐI RA ${this.exitNumber}`
+      }
       const base = DIR_LABELS[this.safeDir] || 'Đi thẳng'
       if (this.alertLevel === 2) return `${base.toUpperCase()} NGAY`
       if (this.alertLevel === 1) return `Sắp ${base.toLowerCase()}`
@@ -349,6 +353,8 @@ export default {
     if (this.speedLimit !== nextLim) this.speedLimit = nextLim
     const nextAlrt = p.alrt || 0
     if (this.alertLevel !== nextAlrt) this.alertLevel = nextAlrt
+    const nextEx = p.ex || 0
+    if (this.exitNumber !== nextEx) this.exitNumber = nextEx
     if (p.vib > 0) this.triggerHaptic(p.vib)
   },
 

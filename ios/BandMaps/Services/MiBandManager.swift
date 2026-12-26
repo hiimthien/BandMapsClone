@@ -188,6 +188,7 @@ final class MiBandManager: NSObject, ObservableObject {
     func pushNavigationUpdate(
         isActive: Bool,
         maneuver: ManeuverType,
+        roundaboutExit: Int? = nil,
         nextAfterManeuver: ManeuverType? = nil,
         routeProgressPercent: Int = 0,
         distanceToTurnMeters: Double,
@@ -238,7 +239,8 @@ final class MiBandManager: NSObject, ObservableObject {
             turnPt: nextTurnPoint,
             ndir: nextAfterManeuver?.bandCode,
             prg: max(0, min(100, routeProgressPercent)),
-            sun: config.sunlightHighContrast ? 1 : 0
+            sun: config.sunlightHighContrast ? 1 : 0,
+            ex: roundaboutExit
         )
 
         // Only publish latestPayload when visible fields changed (prevents 60Hz SwiftUI Map redraws!)
@@ -248,7 +250,8 @@ final class MiBandManager: NSObject, ObservableObject {
             latestPayload.spd != payload.spd ||
             latestPayload.lim != payload.lim ||
             latestPayload.alrt != payload.alrt ||
-            latestPayload.road != payload.road {
+            latestPayload.road != payload.road ||
+            latestPayload.ex != payload.ex {
             latestPayload = payload
         }
 
@@ -305,7 +308,8 @@ final class MiBandManager: NSObject, ObservableObject {
             turnPt: [106, 105],
             ndir: "L",
             prg: 42,
-            sun: config.sunlightHighContrast ? 1 : 0
+            sun: config.sunlightHighContrast ? 1 : 0,
+            ex: nil
         )
         latestPayload = testPayload
         sendPayloadToVelaAppIfReady(testPayload)

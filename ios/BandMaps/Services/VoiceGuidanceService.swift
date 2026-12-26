@@ -57,6 +57,7 @@ final class VoiceGuidanceService: NSObject, ObservableObject {
     func evaluateTurnAnnouncement(
         stepIndex: Int,
         maneuver: ManeuverType,
+        roundaboutExit: Int? = nil,
         distanceMeters: Double,
         roadName: String
     ) {
@@ -83,7 +84,12 @@ final class VoiceGuidanceService: NSObject, ObservableObject {
         guard key != lastSpokenStepKey else { return }
         lastSpokenStepKey = key
 
-        let action = maneuver.shortVietnameseLabel.lowercased()
+        let action: String
+        if maneuver == .roundabout, let exitNum = roundaboutExit {
+            action = "vào vòng xuyến, đi theo lối ra thứ \(exitNum)"
+        } else {
+            action = maneuver.shortVietnameseLabel.lowercased()
+        }
         let roadSuffix = roadName.isEmpty ? "" : " vào \(roadName)"
 
         if threshold == 30 {

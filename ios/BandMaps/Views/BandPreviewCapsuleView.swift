@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Pixel-faithful interactive preview of Xiaomi Smart Band 10 (212x520 AMOLED pill)
-/// Supports Dark AMOLED mode, Outdoor Sunlight High-Contrast mode, Next-Next turn pill, and route progress bar.
+/// Pixel-faithful Full-Map 212x520 preview of Xiaomi Smart Band 10 AMOLED pill.
+/// Full-bleed live vector map covers the entire 212x520 pill with compact floating top & bottom HUD pills.
 struct BandPreviewCapsuleView: View {
     let payload: BandNavigationPayload
     var scale: CGFloat = 0.62
@@ -26,31 +26,27 @@ struct BandPreviewCapsuleView: View {
         return ManeuverType.allCases.first(where: { $0.bandCode == code })
     }
 
-    private var backgroundTint: Color {
+    private var hudBackground: Color {
         switch alertLevel {
-        case .overspeed:
-            return Color(red: 0.45, green: 0.02, blue: 0.04)
-        case .imminentTurn:
-            return isSunlightMode ? Color(red: 0.0, green: 0.34, blue: 0.20) : Color(red: 0.0, green: 0.22, blue: 0.15)
-        case .approachingTurn:
-            return isSunlightMode ? Color(red: 0.38, green: 0.20, blue: 0.0) : Color(red: 0.24, green: 0.14, blue: 0.0)
-        case .normal:
-            return isSunlightMode ? Color(red: 0.04, green: 0.06, blue: 0.10) : Color.black
+        case .overspeed: return Color(red: 0.52, green: 0.04, blue: 0.07).opacity(0.92)
+        case .imminentTurn: return Color(red: 0.0, green: 0.28, blue: 0.18).opacity(0.90)
+        case .approachingTurn: return Color(red: 0.36, green: 0.20, blue: 0.0).opacity(0.90)
+        case .normal: return Color(red: 0.04, green: 0.07, blue: 0.12).opacity(0.86)
         }
     }
 
     private var accentColor: Color {
         switch alertLevel {
-        case .normal: return isSunlightMode ? .yellow : .cyan
-        case .approachingTurn: return .orange
-        case .imminentTurn: return .green
-        case .overspeed: return .red
+        case .normal: return isSunlightMode ? Color.yellow : Color.cyan
+        case .approachingTurn: return Color.orange
+        case .imminentTurn: return Color.green
+        case .overspeed: return Color.red
         }
     }
 
     var body: some View {
         ZStack {
-            // Pill chassis bezel
+            // Pill titanium chassis bezel
             Capsule()
                 .fill(
                     LinearGradient(
@@ -62,160 +58,169 @@ struct BandPreviewCapsuleView: View {
                 .frame(width: baseWidth + 14, height: baseHeight + 14)
                 .shadow(color: .black.opacity(0.75), radius: 14, x: 0, y: 8)
 
-            // Active 212x520 AMOLED screen
+            // Active Full-Screen 212x520 AMOLED Map + Floating HUD Overlay
             ZStack {
-                backgroundTint
+                // Layer 1: Full-Bleed Edge-to-Edge Live Vector Map
+                Canvas { context, size in
+                    let mapBg = isSunlightMode
+                        ? Color(red: 0.10, green: 0.15, blue: 0.22)
+                        : Color(red: 0.05, green: 0.08, blue: 0.13)
+                    context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(mapBg))
 
-                VStack(spacing: 5) {
-                    // Top status bar: Clock + Speed Limit Sign
-                    HStack {
-                        Text(Self.currentTimeString())
-                            .font(.system(size: 16, weight: .bold, design: .rounded))
-                            .foregroundStyle(Color.white.opacity(0.9))
-                        Spacer()
-                        if payload.lim > 0 {
-                            ZStack {
-                                Circle()
-                                    .fill(.white)
-                                    .frame(width: 38, height: 38)
-                                Circle()
-                                    .stroke(.red, lineWidth: 4.5)
-                                    .frame(width: 38, height: 38)
-                                Text("\(payload.lim)")
-                                    .font(.system(size: 15, weight: .black, design: .rounded))
-                                    .foregroundStyle(.black)
-                            }
-                        }
+                    // Subtle urban blocks & road network
+                    let blockColor = Color.white.opacity(isSunlightMode ? 0.08 : 0.04)
+                    for rect in [
+                        CGRect(x: 10, y: 175, width: 54, height: 68),
+                        CGRect(x: 148, y: 185, width: 52, height: 62),
+                        CGRect(x: 12, y: 278, width: 50, height: 60),
+                        CGRect(x: 148, y: 315, width: 52, height: 74)
+                    ] {
+                        context.fill(Path(roundedRect: rect, cornerRadius: 6), with: .color(blockColor))
                     }
-                    .padding(.horizontal, 26)
-                    .padding(.top, 24)
 
-                    // Maneuver Arrow + Distance + Road Name
-                    VStack(spacing: 3) {
-                        HStack(alignment: .center, spacing: 8) {
-                            Image(systemName: maneuver.sfSymbolName)
-                                .font(.system(size: 42, weight: .heavy))
-                                .foregroundStyle(accentColor)
+                    var grid = Path()
+                    for x in stride(from: 34.0, to: size.width, by: 46.0) {
+                        grid.move(to: CGPoint(x: x, y: 0))
+                        grid.addLine(to: CGPoint(x: x, y: size.height))
+                    }
+                    for y in stride(from: 60.0, to: size.height, by: 68.0) {
+                        grid.move(to: CGPoint(x: 0, y: y))
+                        grid.addLine(to: CGPoint(x: size.width, y: y))
+                    }
+                    context.stroke(grid, with: .color(Color.white.opacity(isSunlightMode ? 0.16 : 0.08)), lineWidth: 2)
 
+                    // Project Apple MapKit route polyline across the full 212x520 vertical span
+                    let scaleX = size.width / 212.0
+                    let scaleY = (size.height * 0.72) / 230.0
+                    let yOffset: CGFloat = 95.0
+
+                    if payload.pts.count >= 2 {
+                        var routePath = Path()
+                        let first = payload.pts[0]
+                        routePath.move(to: CGPoint(x: CGFloat(first[0]) * scaleX, y: CGFloat(first[1]) * scaleY + yOffset))
+                        for pt in payload.pts.dropFirst() {
+                            routePath.addLine(to: CGPoint(x: CGFloat(pt[0]) * scaleX, y: CGFloat(pt[1]) * scaleY + yOffset))
+                        }
+                        context.stroke(
+                            routePath,
+                            with: .color(accentColor.opacity(0.32)),
+                            style: StrokeStyle(lineWidth: isSunlightMode ? 24 : 20, lineCap: .round, lineJoin: .round)
+                        )
+                        context.stroke(
+                            routePath,
+                            with: .color(accentColor),
+                            style: StrokeStyle(lineWidth: isSunlightMode ? 11 : 9, lineCap: .round, lineJoin: .round)
+                        )
+                    } else {
+                        // Subtle idle route line
+                        var idlePath = Path()
+                        idlePath.move(to: CGPoint(x: size.width * 0.5, y: size.height - 20))
+                        idlePath.addLine(to: CGPoint(x: size.width * 0.5, y: 80))
+                        context.stroke(
+                            idlePath,
+                            with: .color(accentColor.opacity(0.35)),
+                            style: StrokeStyle(lineWidth: 10, lineCap: .round)
+                        )
+                    }
+
+                    // Next turn beacon dot
+                    if let tp = payload.turnPt, tp.count == 2 {
+                        let cx = CGFloat(tp[0]) * scaleX
+                        let cy = CGFloat(tp[1]) * scaleY + yOffset
+                        let halo = CGRect(x: cx - 14, y: cy - 14, width: 28, height: 28)
+                        let dot = CGRect(x: cx - 7, y: cy - 7, width: 14, height: 14)
+                        context.fill(Path(ellipseIn: halo), with: .color(Color.yellow.opacity(0.38)))
+                        context.fill(Path(ellipseIn: dot), with: .color(Color.yellow))
+                        context.stroke(Path(ellipseIn: dot), with: .color(Color.black), lineWidth: 2)
+                    }
+
+                    // User heading-up navigation arrow chevron
+                    let ux = size.width * 0.5
+                    let uy: CGFloat = 356
+                    var chevron = Path()
+                    chevron.move(to: CGPoint(x: ux, y: uy - 17))
+                    chevron.addLine(to: CGPoint(x: ux + 13, y: uy + 14))
+                    chevron.addLine(to: CGPoint(x: ux, y: uy + 7))
+                    chevron.addLine(to: CGPoint(x: ux - 13, y: uy + 14))
+                    chevron.closeSubpath()
+                    context.fill(chevron, with: .color(Color.white))
+                    context.stroke(chevron, with: .color(Color.blue), lineWidth: 2.5)
+                }
+
+                // Layer 2: Compact Floating Top & Bottom HUD Pills
+                VStack {
+                    // Top HUD Pill
+                    VStack(spacing: 5) {
+                        HStack {
+                            Text(Self.currentTimeString())
+                                .font(.system(size: 14, weight: .bold, design: .rounded))
+                                .foregroundStyle(Color.white.opacity(0.9))
+                            Spacer()
                             if let nextM = nextAfterManeuver, payload.act == 1 {
-                                VStack(spacing: 2) {
-                                    Text("SAU ĐÓ")
+                                HStack(spacing: 3) {
+                                    Text("SAU")
                                         .font(.system(size: 8, weight: .black))
                                         .foregroundStyle(Color.white.opacity(0.7))
                                     Image(systemName: nextM.sfSymbolName)
-                                        .font(.system(size: 18, weight: .bold))
-                                        .foregroundStyle(.yellow)
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundStyle(Color.yellow)
                                 }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 4)
-                                .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.14), in: Capsule())
                             }
-                        }
-
-                        Text(payload.act == 1 ? formatBandDistance(payload.dist) : "Sẵn sàng")
-                            .font(.system(size: 31, weight: .black, design: .rounded))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-
-                        Text(payload.road.isEmpty ? maneuver.shortVietnameseLabel : payload.road)
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(Color.white.opacity(0.92))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .padding(.horizontal, 12)
-                    }
-
-                    // Live Vector Mini-Map Canvas (192x202)
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 24)
-                            .fill(isSunlightMode ? Color(red: 0.11, green: 0.14, blue: 0.20) : Color(red: 0.06, green: 0.08, blue: 0.12))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 24)
-                                    .stroke(accentColor.opacity(isSunlightMode ? 0.9 : 0.5), lineWidth: isSunlightMode ? 2.5 : 1.5)
-                            )
-
-                        Canvas { context, size in
-                            var grid = Path()
-                            for x in stride(from: 24.0, to: size.width, by: 36.0) {
-                                grid.move(to: CGPoint(x: x, y: 0))
-                                grid.addLine(to: CGPoint(x: x, y: size.height))
-                            }
-                            for y in stride(from: 24.0, to: size.height, by: 36.0) {
-                                grid.move(to: CGPoint(x: 0, y: y))
-                                grid.addLine(to: CGPoint(x: size.width, y: y))
-                            }
-                            context.stroke(grid, with: .color(Color.white.opacity(isSunlightMode ? 0.14 : 0.06)), lineWidth: 1)
-
-                            if payload.pts.count >= 2 {
-                                var routePath = Path()
-                                let scaleX = size.width / 212.0
-                                let scaleY = size.height / 230.0
-                                let first = payload.pts[0]
-                                routePath.move(to: CGPoint(x: CGFloat(first[0]) * scaleX, y: CGFloat(first[1]) * scaleY))
-                                for pt in payload.pts.dropFirst() {
-                                    routePath.addLine(to: CGPoint(x: CGFloat(pt[0]) * scaleX, y: CGFloat(pt[1]) * scaleY))
+                            if payload.lim > 0 {
+                                ZStack {
+                                    Circle().fill(Color.white).frame(width: 28, height: 28)
+                                    Circle().stroke(Color.red, lineWidth: 3.5).frame(width: 28, height: 28)
+                                    Text("\(payload.lim)")
+                                        .font(.system(size: 11, weight: .black, design: .rounded))
+                                        .foregroundStyle(Color.black)
                                 }
-
-                                context.stroke(
-                                    routePath,
-                                    with: .color(accentColor.opacity(0.35)),
-                                    style: StrokeStyle(lineWidth: isSunlightMode ? 17 : 14, lineCap: .round, lineJoin: .round)
-                                )
-                                context.stroke(
-                                    routePath,
-                                    with: .color(accentColor),
-                                    style: StrokeStyle(lineWidth: isSunlightMode ? 8.5 : 6.5, lineCap: .round, lineJoin: .round)
-                                )
-                            }
-
-                            if let tp = payload.turnPt, tp.count == 2 {
-                                let scaleX = size.width / 212.0
-                                let scaleY = size.height / 230.0
-                                let cx = CGFloat(tp[0]) * scaleX
-                                let cy = CGFloat(tp[1]) * scaleY
-                                let dotRect = CGRect(x: cx - 7, y: cy - 7, width: 14, height: 14)
-                                context.fill(Path(ellipseIn: dotRect), with: .color(.yellow))
-                                context.stroke(Path(ellipseIn: dotRect), with: .color(.black), lineWidth: 2)
-                            }
-
-                            let ux = size.width * 0.5
-                            let uy = size.height * 0.72
-                            var chevron = Path()
-                            chevron.move(to: CGPoint(x: ux, y: uy - 13))
-                            chevron.addLine(to: CGPoint(x: ux + 10, y: uy + 10))
-                            chevron.addLine(to: CGPoint(x: ux, y: uy + 5))
-                            chevron.addLine(to: CGPoint(x: ux - 10, y: uy + 10))
-                            chevron.closeSubpath()
-                            context.fill(chevron, with: .color(.white))
-                            context.stroke(chevron, with: .color(.blue), lineWidth: 2)
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 24))
-                    }
-                    .frame(width: 190, height: 198)
-
-                    // Route Completion Progress Bar
-                    if payload.act == 1 {
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.18))
-                                Capsule()
-                                    .fill(accentColor)
-                                    .frame(width: geo.size.width * CGFloat(max(4, min(100, payload.prg))) / 100.0)
                             }
                         }
-                        .frame(width: 152, height: 5)
-                    }
 
-                    // Bottom Telemetry: Speed + ETA
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: maneuver.sfSymbolName)
+                                .font(.system(size: 30, weight: .heavy))
+                                .foregroundStyle(accentColor)
+                                .frame(width: 36)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(payload.act == 1 ? formatBandDistance(payload.dist) : "Sẵn sàng")
+                                    .font(.system(size: 22, weight: .black, design: .rounded))
+                                    .foregroundStyle(Color.white)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+
+                                Text(payload.road.isEmpty ? maneuver.shortVietnameseLabel : payload.road)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Color.white.opacity(0.85))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .frame(width: 178)
+                    .background(hudBackground, in: RoundedRectangle(cornerRadius: 22))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22)
+                            .stroke(accentColor.opacity(0.7), lineWidth: 1.2)
+                    )
+                    .padding(.top, 36)
+
+                    Spacer()
+
+                    // Bottom Floating Speed & ETA Pill
+                    HStack(alignment: .center, spacing: 6) {
                         HStack(alignment: .firstTextBaseline, spacing: 2) {
                             Text("\(payload.spd)")
-                                .font(.system(size: 27, weight: .black, design: .rounded))
+                                .font(.system(size: 24, weight: .black, design: .rounded))
                                 .foregroundStyle(alertLevel == .overspeed ? Color.red : Color.white)
                             Text("km/h")
-                                .font(.system(size: 11, weight: .bold))
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(Color.white.opacity(0.7))
                         }
 
@@ -224,16 +229,27 @@ struct BandPreviewCapsuleView: View {
                         if payload.act == 1 {
                             VStack(alignment: .trailing, spacing: 0) {
                                 Text("\(payload.eta)p")
-                                    .font(.system(size: 16, weight: .bold, design: .rounded))
-                                    .foregroundStyle(.green)
+                                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                                    .foregroundStyle(Color.green)
                                 Text(formatBandDistance(payload.rem))
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(.system(size: 10, weight: .medium))
                                     .foregroundStyle(Color.white.opacity(0.75))
                             }
+                        } else {
+                            Text("FULL MAP")
+                                .font(.system(size: 9, weight: .black))
+                                .foregroundStyle(Color.cyan)
                         }
                     }
-                    .padding(.horizontal, 28)
-                    .padding(.bottom, 22)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .frame(width: 158)
+                    .background(hudBackground, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(accentColor.opacity(0.65), lineWidth: 1.2)
+                    )
+                    .padding(.bottom, 34)
                 }
             }
             .frame(width: baseWidth, height: baseHeight)

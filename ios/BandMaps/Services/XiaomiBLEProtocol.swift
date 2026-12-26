@@ -1,196 +1,453 @@
 import Foundation
 import CoreBluetooth
 import CryptoKit
+import CommonCrypto
 import Security
 
-/// Constants and packet framing for Xiaomi Smart Band 9 / 10 (HyperOS / Vela Protobuf over BLE)
+/// Constants for Xiaomi Smart Band 9 / 10 BLE V2/V3 protocol (Service FE95, RX 005E, TX 005F)
 enum XiaomiBLEConstants {
-    /// Xiaomi Wearable Primary Service UUID (0xFE95)
     static let xiaomiServiceUUID = CBUUID(string: "0000FE95-0000-1000-8000-00805F9B34FB")
-    /// Alternate Xiaomi Fitness / Wearable custom service UUID seen on Band 8/9/10
     static let wearableServiceUUID = CBUUID(string: "00003802-0000-1000-8000-00805F9B34FB")
 
-    /// Xiaomi Band 9 / 10 BLE V2 Info / Version (Read)
+    /// Xiaomi Band 9 / 10 BLE V2/V3 characteristics
     static let charVersionInfoUUID = CBUUID(string: "00000050-0000-1000-8000-00805F9B34FB")
-    /// Xiaomi Band 9 / 10 BLE V2 Protobuf RX (Notify)
     static let charV2NotifyUUID = CBUUID(string: "0000005E-0000-1000-8000-00805F9B34FB")
-    /// Xiaomi Band 9 / 10 BLE V2 Protobuf TX (WriteWithoutResponse + Notify)
     static let charV2WriteUUID = CBUUID(string: "0000005F-0000-1000-8000-00805F9B34FB")
 
-    /// Legacy Xiaomi Band 8 Protobuf RX/TX/Mass characteristics (fallback)
+    /// Legacy Band 8 characteristics
     static let charNotifyProtoUUID = CBUUID(string: "00000051-0000-1000-8000-00805F9B34FB")
     static let charWriteProtoUUID = CBUUID(string: "00000052-0000-1000-8000-00805F9B34FB")
     static let charMassDataUUID = CBUUID(string: "00000053-0000-1000-8000-00805F9B34FB")
+}
 
-    /// Packet Command Types (aligned with Xiaomi Wearable Protobuf schema)
-    enum CommandType: UInt64 {
-        case accountAuth = 1
-        case systemControl = 2
-        case notification = 7
-        case navigation = 18
-        case velaInterconnect = 24
+// MARK: - BLE V2/V3 Transport Framing (0xA5 0xA5 + CRC-16/ARC)
+
+enum XiaomiFrame {
+    static let kindNack: UInt8 = 0
+    static let kindAck: UInt8 = 1
+    static let kindSessionConfig: UInt8 = 2
+    static let kindData: UInt8 = 3
+
+    struct Packet {
+        let kind: UInt8
+        let seq: UInt8
+        let payload: Data
     }
 
-    enum AuthSubType: UInt64 {
-        case requestNonce = 26
-        case verifyHmac = 27
+    /// START_SESSION_REQUEST: opcode 1, version 01.00.00, max frame 0xFC00, TX window 32, timeout 10000ms
+    static let startSessionPayload = Data([
+        0x01,
+        0x01, 0x03, 0x00, 0x01, 0x00, 0x00,
+        0x02, 0x02, 0x00, 0x00, 0xFC,
+        0x03, 0x02, 0x00, 0x20, 0x00,
+        0x04, 0x02, 0x00, 0x10, 0x27
+    ])
+
+    static func crc16arc(_ data: Data) -> UInt16 {
+        var crc: UInt16 = 0
+        for byte in data {
+            crc ^= UInt16(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xA001 : (crc >> 1)
+            }
+        }
+        return crc
+    }
+
+    static func encode(kind: UInt8, seq: UInt8, payload: Data) -> Data {
+        let len = UInt16(payload.count)
+        let crc = crc16arc(payload)
+        var out = Data([0xA5, 0xA5, kind & 0x0F, seq])
+        out.append(contentsOf: [
+            UInt8(len & 0xFF), UInt8(len >> 8),
+            UInt8(crc & 0xFF), UInt8(crc >> 8)
+        ])
+        out.append(payload)
+        return out
+    }
+
+    static func drain(_ buffer: inout [UInt8]) -> [Packet] {
+        var packets: [Packet] = []
+        while buffer.count >= 2 {
+            guard buffer[0] == 0xA5, buffer[1] == 0xA5 else {
+                if let next = buffer.dropFirst().firstIndex(of: 0xA5) {
+                    buffer.removeFirst(next)
+                } else {
+                    buffer.removeAll()
+                }
+                continue
+            }
+            guard buffer.count >= 3 else { break }
+            guard (buffer[2] & 0x0F) <= kindData else {
+                buffer.removeFirst()
+                continue
+            }
+            guard buffer.count >= 8 else { break }
+            let len = Int(buffer[4]) | (Int(buffer[5]) << 8)
+            guard buffer.count >= 8 + len else { break }
+            let crc = UInt16(buffer[6]) | (UInt16(buffer[7]) << 8)
+            let payload = Data(buffer[8..<(8 + len)])
+            let kind = buffer[2] & 0x0F
+            let seq = buffer[3]
+            buffer.removeFirst(8 + len)
+            if crc16arc(payload) == crc {
+                packets.append(Packet(kind: kind, seq: seq, payload: payload))
+            }
+        }
+        return packets
     }
 }
 
-/// Handles Xiaomi AuthKey session derivation, Protobuf wrapping, and BLE MTU chunk framing
-final class XiaomiBLEProtocol {
-    private var phoneNonce = Data()
-    private var bandNonce = Data()
-    private var sessionKey: SymmetricKey?
-    private var txCounter: UInt32 = 0
+// MARK: - Xiaomi Wearable Crypto (HKDF-SHA256, HMAC-SHA256, AES-128-CCM, AES-128-CTR)
 
-    var isAuthenticated: Bool {
-        sessionKey != nil
+enum XiaomiCrypto {
+    static func hmacSHA256(key: Data, _ data: Data) -> Data {
+        let code = HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: key))
+        return Data(code)
     }
+
+    static func sessionKeyMaterial(authKey: Data, phoneNonce: Data, watchNonce: Data) -> Data {
+        let okm = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: authKey),
+            salt: phoneNonce + watchNonce,
+            info: Data("miwear-auth".utf8),
+            outputByteCount: 64
+        )
+        return okm.withUnsafeBytes { Data($0) }
+    }
+
+    private static func aesECBBlock(key: Data, _ block: Data) -> [UInt8] {
+        var out = [UInt8](repeating: 0, count: 16)
+        var moved = 0
+        _ = key.withUnsafeBytes { k in
+            block.withUnsafeBytes { b in
+                CCCrypt(
+                    CCOperation(kCCEncrypt),
+                    CCAlgorithm(kCCAlgorithmAES),
+                    CCOptions(kCCOptionECBMode),
+                    k.baseAddress, key.count,
+                    nil,
+                    b.baseAddress, 16,
+                    &out, 16,
+                    &moved
+                )
+            }
+        }
+        return out
+    }
+
+    /// RFC 3610 AES-128-CCM (12-byte nonce, 4-byte tag) used for CompanionDevice in Auth Confirm (1/27)
+    static func ccmEncrypt(key: Data, nonce: Data, plaintext: Data) -> Data {
+        let p = [UInt8](plaintext)
+        let tagLen = 4
+        let lenSize = 3
+
+        func counterBlock(_ counter: Int) -> Data {
+            Data([UInt8(lenSize - 1)]) + nonce + Data([
+                UInt8((counter >> 16) & 0xFF),
+                UInt8((counter >> 8) & 0xFF),
+                UInt8(counter & 0xFF)
+            ])
+        }
+
+        var b0 = Data([UInt8(((tagLen - 2) / 2) << 3 | (lenSize - 1))]) + nonce
+        b0.append(contentsOf: [
+            UInt8((p.count >> 16) & 0xFF),
+            UInt8((p.count >> 8) & 0xFF),
+            UInt8(p.count & 0xFF)
+        ])
+        var mac = aesECBBlock(key: key, b0)
+        for start in stride(from: 0, to: p.count, by: 16) {
+            var block = mac
+            for j in 0..<min(16, p.count - start) {
+                block[j] ^= p[start + j]
+            }
+            mac = aesECBBlock(key: key, Data(block))
+        }
+        let s0 = aesECBBlock(key: key, counterBlock(0))
+        let tag = (0..<tagLen).map { mac[$0] ^ s0[$0] }
+
+        var cipher = Data(capacity: p.count + tagLen)
+        for (n, start) in stride(from: 0, to: p.count, by: 16).enumerated() {
+            let ks = aesECBBlock(key: key, counterBlock(n + 1))
+            for j in 0..<min(16, p.count - start) {
+                cipher.append(p[start + j] ^ ks[j])
+            }
+        }
+        cipher.append(contentsOf: tag)
+        return cipher
+    }
+
+    /// AES-128-CTR (Big-Endian counter, key reused as IV, reset per message) — Xiaomi BLE V2/V3 channel cipher
+    static func ctr(key: Data, _ input: Data) -> Data {
+        var cryptor: CCCryptorRef?
+        let created = key.withUnsafeBytes { k in
+            CCCryptorCreateWithMode(
+                CCOperation(kCCEncrypt),
+                CCMode(kCCModeCTR),
+                CCAlgorithm(kCCAlgorithmAES),
+                CCPadding(ccNoPadding),
+                k.baseAddress,
+                k.baseAddress,
+                key.count,
+                nil, 0, 0,
+                CCModeOptions(kCCModeOptionCTR_BE),
+                &cryptor
+            )
+        }
+        guard created == kCCSuccess, let cryptor else { return input }
+        defer { CCCryptorRelease(cryptor) }
+
+        var out = [UInt8](repeating: 0, count: input.count)
+        var moved = 0
+        _ = input.withUnsafeBytes { i in
+            CCCryptorUpdate(cryptor, i.baseAddress, input.count, &out, out.count, &moved)
+        }
+        return Data(out)
+    }
+}
+
+// MARK: - Xiaomi Smart Band 10 BLE V2/V3 Session Protocol
+
+final class XiaomiBLEProtocol {
+    struct SessionKeys {
+        let decryptionKey: Data
+        let encryptionKey: Data
+        let decryptionNonce: Data
+        let encryptionNonce: Data
+    }
+
+    struct InstalledQuickApp {
+        let packageName: String
+        let fingerprint: Data
+        let appName: String
+    }
+
+    private(set) var phoneNonce = Data()
+    private(set) var sessionKeys: SessionKeys?
+    private(set) var isAuthenticated = false
+    private(set) var txSeq: UInt8 = 0
+    var targetAppFingerprint: Data?
 
     func resetSession() {
         phoneNonce = Data()
-        bandNonce = Data()
-        sessionKey = nil
-        txCounter = 0
+        sessionKeys = nil
+        isAuthenticated = false
+        txSeq = 0
+        targetAppFingerprint = nil
     }
 
-    // MARK: - Step 1: Build Auth Nonce Request Packet (with phone_id)
+    func buildSessionConfigFrame() -> Data {
+        txSeq = 0
+        return XiaomiFrame.encode(
+            kind: XiaomiFrame.kindSessionConfig,
+            seq: 0,
+            payload: XiaomiFrame.startSessionPayload
+        )
+    }
 
-    func buildAuthNonceRequest(phoneId: String) -> Data {
+    func buildAckFrame(for seq: UInt8) -> Data {
+        XiaomiFrame.encode(kind: XiaomiFrame.kindAck, seq: seq, payload: Data())
+    }
+
+    /// Encodes a protobuf WearPacket into an 0xA5 0xA5 Data frame (channel 1, opcode 1 plain / 2 AES-CTR)
+    func encodeCommandFrame(_ protobuf: Data, encrypted: Bool) -> Data {
+        var body = protobuf
+        if encrypted, let keys = sessionKeys {
+            body = XiaomiCrypto.ctr(key: keys.encryptionKey, protobuf)
+        }
+        let payload = Data([0x01, encrypted ? 0x02 : 0x01]) + body
+        let frame = XiaomiFrame.encode(kind: XiaomiFrame.kindData, seq: txSeq, payload: payload)
+        txSeq &+= 1
+        return frame
+    }
+
+    /// Decodes an incoming Data frame on channel 1, decrypting with AES-128-CTR when opcode == 2
+    func decodeCommandPayload(from packet: XiaomiFrame.Packet) -> Data? {
+        guard packet.payload.count >= 2 else { return nil }
+        let channel = packet.payload[0] & 0x0F
+        let opcode = packet.payload[1]
+        guard channel == 1 else { return nil }
+        var body = Data(packet.payload.dropFirst(2))
+        if opcode == 2 {
+            guard let keys = sessionKeys else { return nil }
+            body = XiaomiCrypto.ctr(key: keys.decryptionKey, body)
+        }
+        return body
+    }
+
+    // MARK: - Auth Step 1: WearPacket{type:1, id:26, account(3).appVerify(30){nonce(1), appDeviceID(2)?}}
+
+    func buildAuthNonceCommand(phoneId: String) -> Data {
         var bytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        _ = SecRandomCopyBytes(kSecRandomDefault, 16, &bytes)
         phoneNonce = Data(bytes)
 
-        var writer = ProtobufWriter()
-        writer.writeVarint(fieldNumber: 1, value: XiaomiBLEConstants.CommandType.accountAuth.rawValue)
-        writer.writeVarint(fieldNumber: 2, value: XiaomiBLEConstants.AuthSubType.requestNonce.rawValue)
-        writer.writeSubmessage(fieldNumber: 3) { auth in
-            auth.writeBytes(fieldNumber: 1, bytes: phoneNonce)
-            if !phoneId.isEmpty {
-                auth.writeString(fieldNumber: 2, string: phoneId)
+        var cmd = ProtobufWriter()
+        cmd.writeVarint(fieldNumber: 1, value: 1) // ACCOUNT
+        cmd.writeVarint(fieldNumber: 2, value: 26) // NONCE
+        cmd.writeSubmessage(fieldNumber: 3) { account in
+            account.writeSubmessage(fieldNumber: 30) { verify in
+                verify.writeBytes(fieldNumber: 1, bytes: phoneNonce)
+                if !phoneId.isEmpty {
+                    verify.writeString(fieldNumber: 2, string: phoneId)
+                }
             }
         }
-        return wrapFrame(payload: writer.data, encrypted: false)
+        return cmd.data
     }
 
-    // MARK: - Step 2: Derive Session Key & Build HMAC Auth Verification Packet
+    // MARK: - Auth Step 2: Verify Watch HMAC & Build Confirm Command (type:1, id:27)
 
-    func handleBandNonceResponse(_ rawFrame: Data, authKeyData: Data) -> Data? {
-        let unwrapped = unwrapFrame(rawFrame)
-        let fields = ProtobufReader.parse(unwrapped)
+    enum AuthConfirmResult {
+        case success(confirmCommand: Data)
+        case wrongAuthKey
+        case bandHeldByMiFitness
+    }
 
-        // Extract 16-byte band nonce from nested auth response if present; fallback to raw slice
-        var extractedNonce: Data?
-        for field in fields where field.fieldNumber == 3 {
-            if let nested = field.bytesValue {
-                let sub = ProtobufReader.parse(nested)
-                extractedNonce = sub.first(where: { $0.fieldNumber == 1 })?.bytesValue
-            }
+    func handleWatchVerify(commandBody: Data, authKey: Data, deviceName: String) -> AuthConfirmResult {
+        let root = ProtobufReader.parse(commandBody)
+        guard let accountBytes = root.first(where: { $0.fieldNumber == 3 })?.bytesValue else {
+            return .bandHeldByMiFitness
+        }
+        let accountFields = ProtobufReader.parse(accountBytes)
+        guard let verifyBytes = accountFields.first(where: { $0.fieldNumber == 31 })?.bytesValue else {
+            return .bandHeldByMiFitness
+        }
+        let verifyFields = ProtobufReader.parse(verifyBytes)
+        guard let watchNonce = verifyFields.first(where: { $0.fieldNumber == 1 })?.bytesValue,
+              let watchHmac = verifyFields.first(where: { $0.fieldNumber == 2 })?.bytesValue else {
+            return .bandHeldByMiFitness
         }
 
-        let resolvedBandNonce = extractedNonce ?? (unwrapped.count >= 16 ? unwrapped.prefix(16) : Data(repeating: 0x01, count: 16))
-        bandNonce = resolvedBandNonce
-
-        // Derive session key using HKDF-SHA256(ikm: authKey, salt: phoneNonce + bandNonce, info: "miwear-auth")
-        var salt = Data()
-        salt.append(phoneNonce)
-        salt.append(bandNonce)
-
-        let derived = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: authKeyData),
-            salt: salt,
-            info: Data("miwear-auth".utf8),
-            outputByteCount: 16
+        let okm = [UInt8](XiaomiCrypto.sessionKeyMaterial(authKey: authKey, phoneNonce: phoneNonce, watchNonce: watchNonce))
+        let keys = SessionKeys(
+            decryptionKey: Data(okm[0..<16]),
+            encryptionKey: Data(okm[16..<32]),
+            decryptionNonce: Data(okm[32..<36]),
+            encryptionNonce: Data(okm[36..<40])
         )
-        sessionKey = derived
 
-        // Compute HMAC-SHA256 proof over (bandNonce + phoneNonce)
-        var challenge = Data()
-        challenge.append(bandNonce)
-        challenge.append(phoneNonce)
-        let mac = HMAC<SHA256>.authenticationCode(for: challenge, using: derived)
-
-        var writer = ProtobufWriter()
-        writer.writeVarint(fieldNumber: 1, value: XiaomiBLEConstants.CommandType.accountAuth.rawValue)
-        writer.writeVarint(fieldNumber: 2, value: XiaomiBLEConstants.AuthSubType.verifyHmac.rawValue)
-        writer.writeSubmessage(fieldNumber: 3) { verify in
-            verify.writeBytes(fieldNumber: 1, bytes: Data(mac))
+        let expectedWatchHmac = XiaomiCrypto.hmacSHA256(key: keys.decryptionKey, watchNonce + phoneNonce)
+        guard expectedWatchHmac == watchHmac else {
+            return .wrongAuthKey
         }
-        return wrapFrame(payload: writer.data, encrypted: false)
+
+        sessionKeys = keys
+
+        // Build CompanionDevice{device_type(1): 1 (iOS), device_name(3), app_capability(4): 0xFFFFFFFF}
+        var companion = ProtobufWriter()
+        companion.writeVarint(fieldNumber: 1, value: 1)
+        companion.writeString(fieldNumber: 3, string: deviceName)
+        companion.writeVarint(fieldNumber: 4, value: 0xFFFF_FFFF)
+
+        let ccmNonce = keys.encryptionNonce + Data(count: 8)
+        let encryptedCompanion = XiaomiCrypto.ccmEncrypt(
+            key: keys.encryptionKey,
+            nonce: ccmNonce,
+            plaintext: companion.data
+        )
+        let phoneHmac = XiaomiCrypto.hmacSHA256(key: keys.encryptionKey, phoneNonce + watchNonce)
+
+        var cmd = ProtobufWriter()
+        cmd.writeVarint(fieldNumber: 1, value: 1)  // ACCOUNT
+        cmd.writeVarint(fieldNumber: 2, value: 27) // AUTH CONFIRM
+        cmd.writeSubmessage(fieldNumber: 3) { account in
+            account.writeSubmessage(fieldNumber: 32) { confirm in
+                confirm.writeBytes(fieldNumber: 1, bytes: phoneHmac)
+                confirm.writeBytes(fieldNumber: 2, bytes: encryptedCompanion)
+            }
+        }
+        return .success(confirmCommand: cmd.data)
     }
 
-    // MARK: - Step 3: Encode Vela Interconnect Navigation Frame
+    func markAuthenticated() {
+        isAuthenticated = true
+    }
 
-    func buildVelaNavigationPacket(packageName: String, payload: BandNavigationPayload) throws -> Data {
+    // MARK: - ThirdpartyApp (Vela QuickApp .rpk) Commands (WearPacket.Type = 20, payload field = 22)
+
+    /// 20/0: GET_INSTALLED_LIST — retrieves installed `.rpk` apps & their exact `fingerprint` bytes
+    func buildGetInstalledAppsCommand() -> Data {
+        var cmd = ProtobufWriter()
+        cmd.writeVarint(fieldNumber: 1, value: 20) // THIRDPARTY_APP
+        cmd.writeVarint(fieldNumber: 2, value: 0)  // GET_INSTALLED_LIST
+        return cmd.data
+    }
+
+    /// Parses 20/0 reply (`thirdparty_app(22).app_item_list(1).list(1)[]`)
+    static func parseInstalledApps(from commandBody: Data) -> [InstalledQuickApp] {
+        let root = ProtobufReader.parse(commandBody)
+        guard let tpBytes = root.first(where: { $0.fieldNumber == 22 })?.bytesValue else { return [] }
+        let tpFields = ProtobufReader.parse(tpBytes)
+        guard let listBytes = tpFields.first(where: { $0.fieldNumber == 1 })?.bytesValue else { return [] }
+        let listFields = ProtobufReader.parse(listBytes)
+
+        var apps: [InstalledQuickApp] = []
+        for entry in listFields where entry.fieldNumber == 1 {
+            guard let itemBytes = entry.bytesValue else { continue }
+            let fields = ProtobufReader.parse(itemBytes)
+            guard let pkgData = fields.first(where: { $0.fieldNumber == 1 })?.bytesValue,
+                  let pkg = String(data: pkgData, encoding: .utf8),
+                  let fp = fields.first(where: { $0.fieldNumber == 2 })?.bytesValue else {
+                continue
+            }
+            let appName = fields.first(where: { $0.fieldNumber == 5 })?.bytesValue
+                .flatMap { String(data: $0, encoding: .utf8) } ?? pkg
+            apps.append(InstalledQuickApp(packageName: pkg, fingerprint: fp, appName: appName))
+        }
+        return apps
+    }
+
+    /// 20/7: SYNC_PHONE_APP_STATUS (status = 1 CONNECTED) so Vela `@system.interconnect` opens
+    func buildSyncPhoneAppStatusCommand(packageName: String, fingerprint: Data, connected: Bool = true) -> Data {
+        var cmd = ProtobufWriter()
+        cmd.writeVarint(fieldNumber: 1, value: 20) // THIRDPARTY_APP
+        cmd.writeVarint(fieldNumber: 2, value: 7)  // SYNC_PHONE_APP_STATUS
+        cmd.writeSubmessage(fieldNumber: 22) { tp in
+            tp.writeSubmessage(fieldNumber: 8) { status in
+                status.writeSubmessage(fieldNumber: 1) { basic in
+                    basic.writeString(fieldNumber: 1, string: packageName)
+                    basic.writeBytes(fieldNumber: 2, bytes: fingerprint)
+                }
+                status.writeVarint(fieldNumber: 2, value: connected ? 1 : 2)
+            }
+        }
+        return cmd.data
+    }
+
+    /// 20/4: LAUNCH_APP — automatically launches BandMaps `.rpk` right on Mi Band 10 screen!
+    func buildLaunchAppCommand(packageName: String, fingerprint: Data) -> Data {
+        var cmd = ProtobufWriter()
+        cmd.writeVarint(fieldNumber: 1, value: 20) // THIRDPARTY_APP
+        cmd.writeVarint(fieldNumber: 2, value: 4)  // LAUNCH_APP
+        cmd.writeSubmessage(fieldNumber: 22) { tp in
+            tp.writeSubmessage(fieldNumber: 6) { launch in
+                launch.writeSubmessage(fieldNumber: 1) { basic in
+                    basic.writeString(fieldNumber: 1, string: packageName)
+                    basic.writeBytes(fieldNumber: 2, bytes: fingerprint)
+                }
+                launch.writeString(fieldNumber: 2, string: "")
+            }
+        }
+        return cmd.data
+    }
+
+    /// 20/8: SEND_PHONE_MESSAGE — delivers JSON `BandNavigationPayload` directly to `interconnect.onmessage` in `.rpk`!
+    func buildSendPhoneMessageCommand(packageName: String, fingerprint: Data, payload: BandNavigationPayload) throws -> Data {
         let jsonData = try JSONEncoder().encode(payload)
-
-        var writer = ProtobufWriter()
-        writer.writeVarint(fieldNumber: 1, value: XiaomiBLEConstants.CommandType.velaInterconnect.rawValue)
-        writer.writeVarint(fieldNumber: 2, value: 1) // Send message to QuickApp
-        writer.writeSubmessage(fieldNumber: 24) { msg in
-            msg.writeString(fieldNumber: 1, string: packageName)
-            msg.writeBytes(fieldNumber: 2, bytes: jsonData)
-            msg.writeVarint(fieldNumber: 3, value: UInt64(payload.seq))
-        }
-
-        return wrapFrame(payload: writer.data, encrypted: sessionKey != nil)
-    }
-
-    // MARK: - Frame Header & MTU Chunking
-
-    /// Framing format: [0x5A, 0xA5, flags, seq_lo, len_lo, len_hi, payload...]
-    private func wrapFrame(payload: Data, encrypted: Bool) -> Data {
-        txCounter &+= 1
-        var body = payload
-        var flags: UInt8 = 0x00
-
-        if encrypted, let key = sessionKey {
-            // Nonce: 12-byte counter-derived nonce for AES-GCM envelope
-            var nonceBytes = Data(repeating: 0, count: 12)
-            var counterLE = txCounter.littleEndian
-            withUnsafeBytes(of: &counterLE) { ptr in
-                nonceBytes.replaceSubrange(8..<12, with: ptr)
-            }
-            if let nonce = try? AES.GCM.Nonce(data: nonceBytes),
-               let sealed = try? AES.GCM.seal(payload, using: key, nonce: nonce) {
-                var combined = Data()
-                combined.append(sealed.ciphertext)
-                combined.append(sealed.tag)
-                body = combined
-                flags = 0x01
+        var cmd = ProtobufWriter()
+        cmd.writeVarint(fieldNumber: 1, value: 20) // THIRDPARTY_APP
+        cmd.writeVarint(fieldNumber: 2, value: 8)  // SEND_PHONE_MESSAGE
+        cmd.writeSubmessage(fieldNumber: 22) { tp in
+            tp.writeSubmessage(fieldNumber: 9) { msg in
+                msg.writeSubmessage(fieldNumber: 1) { basic in
+                    basic.writeString(fieldNumber: 1, string: packageName)
+                    basic.writeBytes(fieldNumber: 2, bytes: fingerprint)
+                }
+                msg.writeBytes(fieldNumber: 2, bytes: jsonData)
             }
         }
-
-        var frame = Data(capacity: 6 + body.count)
-        frame.append(0x5A)
-        frame.append(0xA5)
-        frame.append(flags)
-        frame.append(UInt8(txCounter & 0xFF))
-        let length = UInt16(min(body.count, Int(UInt16.max)))
-        frame.append(UInt8(length & 0xFF))
-        frame.append(UInt8((length >> 8) & 0xFF))
-        frame.append(body)
-        return frame
-    }
-
-    private func unwrapFrame(_ frame: Data) -> Data {
-        if frame.count > 6 && frame[0] == 0x5A && frame[1] == 0xA5 {
-            return frame.subdata(in: 6..<frame.count)
-        }
-        return frame
-    }
-
-    /// Splits a framed packet into BLE MTU chunks (leaving 3 bytes ATT overhead)
-    static func chunk(_ data: Data, mtu: Int) -> [Data] {
-        let chunkSize = max(20, min(mtu, 244))
-        var chunks: [Data] = []
-        var offset = 0
-        while offset < data.count {
-            let end = min(offset + chunkSize, data.count)
-            chunks.append(data.subdata(in: offset..<end))
-            offset = end
-        }
-        return chunks
+        return cmd.data
     }
 }

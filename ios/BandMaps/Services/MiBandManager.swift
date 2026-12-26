@@ -41,9 +41,12 @@ final class MiBandManager: NSObject, ObservableObject {
     private var connectedPeripheral: CBPeripheral?
     private var writeCharacteristic: CBCharacteristic?
     private var notifyCharacteristic: CBCharacteristic?
-    private var massDataCharacteristic: CBCharacteristic?
 
     private let bleProtocol = XiaomiBLEProtocol()
+    private var rxBuffer: [UInt8] = []
+    private var writeQueue: [(Data, CBCharacteristic)] = []
+    private var sessionOpened = false
+
     private var sequenceNumber: Int = 0
     private var lastBlePushDate: Date = .distantPast
     private var lastAncsSignature: String = ""
@@ -76,7 +79,7 @@ final class MiBandManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Scanning & Discovering Mi Band 10 on iOS
+    // MARK: - Scanning & Connecting Mi Band 10 on iOS
 
     func startScan() {
         guard centralManager.state == .poweredOn else {
@@ -87,10 +90,8 @@ final class MiBandManager: NSObject, ObservableObject {
 
         discoveredDevices.removeAll()
         connectionState = .scanning
-        log(.info, "Bắt đầu quét Xiaomi Smart Band 10 (kể cả thiết bị đã ghép với Mi Fitness)...")
+        log(.info, "Bắt đầu quét Xiaomi Smart Band 10...")
 
-        // Critical on iOS: Mi Band 10 paired with Mi Fitness stops advertising,
-        // so we MUST query already-connected system peripherals by Xiaomi Service UUIDs!
         let systemConnected = centralManager.retrieveConnectedPeripherals(withServices: [
             XiaomiBLEConstants.xiaomiServiceUUID,
             XiaomiBLEConstants.wearableServiceUUID
@@ -101,7 +102,6 @@ final class MiBandManager: NSObject, ObservableObject {
             log(.info, "Phát hiện thiết bị đã ghép hệ thống: \(p.name ?? p.identifier.uuidString)")
         }
 
-        // Also scan actively for advertising Xiaomi devices
         centralManager.scanForPeripherals(
             withServices: nil,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
@@ -125,6 +125,10 @@ final class MiBandManager: NSObject, ObservableObject {
     func connect(to device: DiscoveredBandPeripheral) {
         stopScan()
         bleProtocol.resetSession()
+        rxBuffer.removeAll()
+        writeQueue.removeAll()
+        sessionOpened = false
+
         connectedPeripheral = device.peripheral
         connectedPeripheral?.delegate = self
         config.savedPeripheralUUID = device.id.uuidString
@@ -143,7 +147,9 @@ final class MiBandManager: NSObject, ObservableObject {
         connectedPeripheral = nil
         writeCharacteristic = nil
         notifyCharacteristic = nil
-        massDataCharacteristic = nil
+        rxBuffer.removeAll()
+        writeQueue.removeAll()
+        sessionOpened = false
         bleProtocol.resetSession()
         connectionState = config.syncMode == .ancsFallback ? .ancsOnly : .disconnected
         log(.info, "Đã ngắt kết nối Mi Band 10.")
@@ -169,7 +175,6 @@ final class MiBandManager: NSObject, ObservableObject {
         let limitInt = speedLimitKmh ?? 0
         let distInt = max(0, Int(distanceToTurnMeters.rounded()))
 
-        // Determine alert state & vibration cue
         var alert: BandAlertLevel = .normal
         var vibratePattern = 0
 
@@ -184,7 +189,6 @@ final class MiBandManager: NSObject, ObservableObject {
             vibratePattern = config.vibrationEnabled ? 1 : 0
         }
 
-        // Only fire haptic edge-trigger on state transition so band doesn't buzz endlessly
         let shouldPulseVibration = (alert != lastAlertLevel && alert != .normal)
         lastAlertLevel = alert
 
@@ -211,21 +215,18 @@ final class MiBandManager: NSObject, ObservableObject {
 
         latestPayload = payload
 
-        // Optional iPhone haptic feedback on critical alerts
         if shouldPulseVibration && config.phoneHapticsEnabled {
             let generator = UINotificationFeedbackGenerator()
             generator.notificationOccurred(alert == .overspeed ? .error : .warning)
         }
 
-        // Throttle BLE packets to ~1.5 Hz unless alert escalated
         let now = Date()
-        let bleInterval = shouldPulseVibration ? 0.15 : 0.65
+        let bleInterval = shouldPulseVibration ? 0.15 : 0.70
         if now.timeIntervalSince(lastBlePushDate) >= bleInterval {
             lastBlePushDate = now
-            sendViaBLEIfReady(payload: payload)
+            sendPayloadToVelaAppIfReady(payload)
         }
 
-        // ANCS fallback (works immediately with official Mi Fitness on iPhone 12 Pro!)
         let shouldUseANCS = (config.syncMode == .ancsFallback) ||
             (config.syncMode == .hybrid && connectionState != .connected)
         if shouldUseANCS && isActive {
@@ -261,55 +262,198 @@ final class MiBandManager: NSObject, ObservableObject {
             sun: config.sunlightHighContrast ? 1 : 0
         )
         latestPayload = testPayload
-        sendViaBLEIfReady(payload: testPayload)
+        sendPayloadToVelaAppIfReady(testPayload)
         sendLocalANCSNotification(
-            title: "➡️ Rẽ phải sau 80m • Đ. Nguyễn Huệ",
+            title: "→ Rẽ phải sau 80m • Đ. Nguyễn Huệ",
             body: "BandMaps → Mi Band 10 (58/50 km/h)",
             delaySeconds: nil
         )
         log(.tx, "Đã gửi gói kiểm tra tới Mi Band 10 (BLE + ANCS).")
     }
 
-    /// Schedules a test turn alert 5 seconds later so the user can lock the iPhone screen and verify Mi Band 10 ANCS delivery
     func sendDelayedLockScreenTestAlert(delaySeconds: TimeInterval = 5) {
         sendLocalANCSNotification(
-            title: "➡️ Rẽ phải sau 100m • Đường Số 1",
+            title: "→ Rẽ phải sau 100m • Đường Số 1",
             body: "BandMaps đang kết nối Mi Band 10 thành công!",
             delaySeconds: delaySeconds
         )
         log(.tx, "Đã hẹn gửi thông báo test sau \(Int(delaySeconds)) giây — hãy khóa màn hình iPhone ngay!")
     }
 
-    // MARK: - BLE Transmission
+    // MARK: - BLE V2/V3 Frame Queue & Encrypted Transmission
 
-    private func sendViaBLEIfReady(payload: BandNavigationPayload) {
-        guard let peripheral = connectedPeripheral,
-              let txChar = massDataCharacteristic ?? writeCharacteristic else {
+    private func sendPayloadToVelaAppIfReady(_ payload: BandNavigationPayload) {
+        guard bleProtocol.isAuthenticated,
+              let fp = bleProtocol.targetAppFingerprint else {
             return
         }
-
         do {
-            let framed = try bleProtocol.buildVelaNavigationPacket(
+            let cmd = try bleProtocol.buildSendPhoneMessageCommand(
                 packageName: config.velaPackageName,
+                fingerprint: fp,
                 payload: payload
             )
-            let maxLen = peripheral.maximumWriteValueLength(for: .withoutResponse)
-            let chunks = XiaomiBLEProtocol.chunk(framed, mtu: maxLen)
-            let writeType: CBCharacteristicWriteType = txChar.properties.contains(.writeWithoutResponse)
-                ? .withoutResponse
-                : .withResponse
-
-            for chunk in chunks {
-                peripheral.writeValue(chunk, for: txChar, type: writeType)
-            }
+            sendCommand(cmd, encrypted: true)
             packetsSentCount += 1
             lastSyncTimestamp = Date()
         } catch {
-            log(.error, "Lỗi đóng gói BLE: \(error.localizedDescription)")
+            log(.error, "Lỗi đóng gói JSON Vela: \(error.localizedDescription)")
         }
     }
 
-    // MARK: - ANCS Local Notification Bridge (iOS -> Mi Fitness -> Mi Band 10)
+    private func sendCommand(_ protobuf: Data, encrypted: Bool) {
+        let frame = bleProtocol.encodeCommandFrame(protobuf, encrypted: encrypted)
+        enqueueFrame(frame)
+    }
+
+    private func enqueueFrame(_ frame: Data) {
+        guard let peripheral = connectedPeripheral, let tx = writeCharacteristic else { return }
+        let writeType: CBCharacteristicWriteType = tx.properties.contains(.writeWithoutResponse)
+            ? .withoutResponse
+            : .withResponse
+        let chunkSize = max(20, peripheral.maximumWriteValueLength(for: writeType))
+        var offset = 0
+        while offset < frame.count {
+            let end = min(offset + chunkSize, frame.count)
+            writeQueue.append((frame.subdata(in: offset..<end), tx))
+            offset = end
+        }
+        pumpWriteQueue()
+    }
+
+    private func pumpWriteQueue() {
+        guard let peripheral = connectedPeripheral else { return }
+        while !writeQueue.isEmpty {
+            let (chunk, tx) = writeQueue[0]
+            if tx.properties.contains(.writeWithoutResponse) {
+                guard peripheral.canSendWriteWithoutResponse else { return }
+                writeQueue.removeFirst()
+                peripheral.writeValue(chunk, for: tx, type: .withoutResponse)
+            } else {
+                writeQueue.removeFirst()
+                peripheral.writeValue(chunk, for: tx, type: .withResponse)
+            }
+        }
+    }
+
+    // MARK: - Handle Decoded Xiaomi V2/V3 Frames
+
+    private func processIncomingPackets(_ packets: [XiaomiFrame.Packet]) {
+        for packet in packets {
+            switch packet.kind {
+            case XiaomiFrame.kindSessionConfig:
+                log(.rx, "Nhận SessionConfig OK từ Mi Band 10!")
+                if !sessionOpened {
+                    sessionOpened = true
+                    let nonceCmd = bleProtocol.buildAuthNonceCommand(phoneId: config.phoneId)
+                    sendCommand(nonceCmd, encrypted: false)
+                    log(.tx, "→ Auth 1/2: Gửi Nonce xác thực...")
+                }
+
+            case XiaomiFrame.kindData:
+                // Always ACK every received data packet immediately
+                enqueueFrame(bleProtocol.buildAckFrame(for: packet.seq))
+                if let body = bleProtocol.decodeCommandPayload(from: packet) {
+                    handleWearPacket(body)
+                }
+
+            case XiaomiFrame.kindAck:
+                break
+
+            case XiaomiFrame.kindNack:
+                log(.warning, "← NACK seq=\(packet.seq)")
+
+            default:
+                break
+            }
+        }
+    }
+
+    private func handleWearPacket(_ body: Data) {
+        let fields = ProtobufReader.parse(body)
+        let type = fields.first(where: { $0.fieldNumber == 1 })?.varintValue ?? 0
+        let subtype = fields.first(where: { $0.fieldNumber == 2 })?.varintValue ?? 0
+        let status = fields.first(where: { $0.fieldNumber == 100 })?.varintValue ?? 0
+
+        switch (type, subtype) {
+        case (1, 26): // Auth Step 1 reply (watch nonce + watch HMAC)
+            guard let authKey = config.authKeyData else {
+                log(.error, "AuthKey không hợp lệ.")
+                return
+            }
+            switch bleProtocol.handleWatchVerify(
+                commandBody: body,
+                authKey: authKey,
+                deviceName: UIDevice.current.name
+            ) {
+            case .success(let confirmCmd):
+                sendCommand(confirmCmd, encrypted: false)
+                log(.tx, "→ Auth 2/2: HMAC khớp! Đã gửi AES-CCM Confirm...")
+            case .wrongAuthKey:
+                log(.error, "AuthKey không khớp với Mi Band 10! Hãy lấy lại key mới nhất từ Mi Fitness.")
+                connectionState = config.syncMode == .ancsFallback ? .ancsOnly : .disconnected
+            case .bandHeldByMiFitness:
+                log(.warning, "Mi Fitness đang giữ kênh BLE! Hãy vuốt tắt Mi Fitness rồi bấm Quét & kết nối lại.")
+            }
+
+        case (1, 27): // Auth Step 2 confirm reply -> AUTHENTICATED!
+            if status == 0 {
+                bleProtocol.markAuthenticated()
+                connectionState = .connected
+                log(.info, "Xác thực Mi Band 10 THÀNH CÔNG! Đang dò mini-app \(config.velaPackageName)...")
+                sendCommand(bleProtocol.buildGetInstalledAppsCommand(), encrypted: true)
+            } else {
+                log(.error, "Xác thực Auth 2/2 bị từ chối (status=\(status)).")
+            }
+
+        case (20, 0): // GET_INSTALLED_LIST reply
+            let apps = XiaomiBLEProtocol.parseInstalledApps(from: body)
+            log(.rx, "Tìm thấy \(apps.count) QuickApp trên Mi Band 10.")
+            if let match = apps.first(where: { $0.packageName == config.velaPackageName }) {
+                bleProtocol.targetAppFingerprint = match.fingerprint
+                log(.info, "Khớp \(match.appName) (\(match.packageName))! Đang mở bản đồ trên Mi Band 10...")
+                // 1. Announce phone companion app CONNECTED
+                sendCommand(
+                    bleProtocol.buildSyncPhoneAppStatusCommand(
+                        packageName: match.packageName,
+                        fingerprint: match.fingerprint,
+                        connected: true
+                    ),
+                    encrypted: true
+                )
+                // 2. Auto-launch BandMaps on Mi Band 10 screen!
+                sendCommand(
+                    bleProtocol.buildLaunchAppCommand(
+                        packageName: match.packageName,
+                        fingerprint: match.fingerprint
+                    ),
+                    encrypted: true
+                )
+                // 3. Push current navigation state immediately
+                sendPayloadToVelaAppIfReady(latestPayload)
+            } else {
+                let names = apps.map { $0.packageName }.joined(separator: ", ")
+                log(.warning, "Chưa thấy \(config.velaPackageName) trên đồng hồ (đang có: \(names.isEmpty ? "trống" : names)).")
+            }
+
+        case (20, 6): // Band asks phone app connection status
+            if let fp = bleProtocol.targetAppFingerprint {
+                sendCommand(
+                    bleProtocol.buildSyncPhoneAppStatusCommand(
+                        packageName: config.velaPackageName,
+                        fingerprint: fp,
+                        connected: true
+                    ),
+                    encrypted: true
+                )
+            }
+
+        default:
+            log(.rx, "← WearPacket \(type)/\(subtype) (status=\(status), \(body.count)B)")
+        }
+    }
+
+    // MARK: - ANCS Local Notification Bridge (Fallback via Mi Fitness)
 
     private func requestNotificationPermissionIfNeeded() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
@@ -358,13 +502,11 @@ final class MiBandManager: NSObject, ObservableObject {
 
     private func sendLocalANCSNotification(title: String, body: String, delaySeconds: TimeInterval?) {
         let center = UNUserNotificationCenter.current()
-        // Clear old turn notifications so Mi Band 10 always triggers a fresh alert
         center.removeAllDeliveredNotifications()
 
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        // Non-nil sound is REQUIRED on iOS for ANCS to forward & vibrate Bluetooth wearables like Mi Band 10
         content.sound = .default
         content.interruptionLevel = .active
 
@@ -465,11 +607,11 @@ extension MiBandManager: CBCentralManagerDelegate {
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         Task { @MainActor in
             if !self.config.isAuthKeyValid && self.config.syncMode != .directBLEVela {
-                self.log(.info, "Chưa nhập AuthKey — chuyển sang chế độ ANCS (Mi Fitness) để nhận chỉ đường ngay.")
+                self.log(.info, "Chưa nhập AuthKey — chuyển sang chế độ ANCS (Mi Fitness).")
                 self.connectionState = .ancsOnly
                 return
             }
-            self.log(.info, "Đã thiết lập kết nối GATT với \(peripheral.name ?? "Mi Band 10"). Đang dò dịch vụ Xiaomi...")
+            self.log(.info, "Đã thiết lập GATT với \(peripheral.name ?? "Mi Band 10"). Đang dò FE95...")
             self.connectionState = .handshaking
             peripheral.discoverServices([
                 XiaomiBLEConstants.xiaomiServiceUUID,
@@ -489,9 +631,11 @@ extension MiBandManager: CBCentralManagerDelegate {
         Task { @MainActor in
             self.log(.warning, "Mất kết nối BLE với Mi Band 10.")
             self.bleProtocol.resetSession()
+            self.rxBuffer.removeAll()
+            self.writeQueue.removeAll()
+            self.sessionOpened = false
             self.writeCharacteristic = nil
             self.notifyCharacteristic = nil
-            self.massDataCharacteristic = nil
             self.connectionState = self.config.syncMode == .ancsFallback ? .ancsOnly : .disconnected
         }
     }
@@ -507,7 +651,6 @@ extension MiBandManager: CBPeripheralDelegate {
                 return
             }
             guard let services = peripheral.services, !services.isEmpty else {
-                self.log(.warning, "Không thấy service 0xFE95; đang quét toàn bộ dịch vụ của thiết bị...")
                 peripheral.discoverServices(nil)
                 return
             }
@@ -523,82 +666,62 @@ extension MiBandManager: CBPeripheralDelegate {
             guard let chars = service.characteristics else { return }
             for char in chars {
                 switch char.uuid {
-                // Xiaomi Smart Band 9 / 10 BLE V2 (FE95 -> 0050 / 005E / 005F)
                 case XiaomiBLEConstants.charVersionInfoUUID:
                     peripheral.readValue(for: char)
-                    self.log(.info, "Đang đọc thông tin phiên bản 0050...")
                 case XiaomiBLEConstants.charV2NotifyUUID:
                     self.notifyCharacteristic = char
                     peripheral.setNotifyValue(true, for: char)
-                    self.log(.info, "Đã gắn RX Notify Mi Band 10 (005E).")
+                    self.log(.info, "Đã bật RX Notify (005E).")
                 case XiaomiBLEConstants.charV2WriteUUID:
                     self.writeCharacteristic = char
-                    self.massDataCharacteristic = char
-                    if char.properties.contains(.notify) {
-                        peripheral.setNotifyValue(true, for: char)
-                    }
-                    self.log(.info, "Đã gắn TX/Data Mi Band 10 (005F).")
-
-                // Legacy Band 8 fallback (0051 / 0052 / 0053)
-                case XiaomiBLEConstants.charNotifyProtoUUID:
-                    if self.notifyCharacteristic == nil {
-                        self.notifyCharacteristic = char
-                        peripheral.setNotifyValue(true, for: char)
-                        self.log(.info, "Đã bật Notify trên characteristic 0051.")
-                    }
-                case XiaomiBLEConstants.charWriteProtoUUID:
-                    if self.writeCharacteristic == nil {
-                        self.writeCharacteristic = char
-                        self.log(.info, "Đã gắn TX Protobuf characteristic 0052.")
-                    }
-                case XiaomiBLEConstants.charMassDataUUID:
-                    if self.massDataCharacteristic == nil {
-                        self.massDataCharacteristic = char
-                        self.log(.info, "Đã gắn TX Interconnect/MassData characteristic 0053.")
-                    }
+                    self.log(.info, "Đã gắn TX Write (005F).")
                 default:
-                    self.log(.info, "Char khác: \(char.uuid.uuidString) [props=\(char.properties.rawValue)]")
                     break
                 }
             }
+        }
+    }
 
-            // Begin Xiaomi AuthKey handshake once TX characteristic (005F or 0052) is discovered
-            if let tx = self.writeCharacteristic {
-                if self.config.isAuthKeyValid {
-                    let req = self.bleProtocol.buildAuthNonceRequest(phoneId: self.config.phoneId)
-                    let writeType: CBCharacteristicWriteType = tx.properties.contains(.writeWithoutResponse)
-                        ? .withoutResponse
-                        : .withResponse
-                    peripheral.writeValue(req, for: tx, type: writeType)
-                    self.log(.tx, "Đã gửi gói Auth Nonce qua \(tx.uuid.uuidString) (\(req.count)B, \(writeType == .withoutResponse ? "noResp" : "withResp")).")
-                } else {
-                    self.log(.warning, "Chưa nhập AuthKey 32 ký tự hợp lệ — dùng chế độ ANCS dự phòng.")
-                    self.connectionState = self.config.syncMode == .directBLEVela ? .handshaking : .ancsOnly
-                }
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        Task { @MainActor in
+            if let error {
+                self.log(.error, "Lỗi bật Notify \(characteristic.uuid.uuidString): \(error.localizedDescription)")
+                return
             }
+            if characteristic.uuid == XiaomiBLEConstants.charV2NotifyUUID,
+               characteristic.isNotifying,
+               self.writeCharacteristic != nil,
+               self.config.isAuthKeyValid {
+                let sessionFrame = self.bleProtocol.buildSessionConfigFrame()
+                self.enqueueFrame(sessionFrame)
+                self.log(.tx, "→ SessionConfig (0xA5A5, \(sessionFrame.count)B) qua 005F...")
+            }
+        }
+    }
+
+    nonisolated func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        Task { @MainActor in
+            self.pumpWriteQueue()
         }
     }
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard let data = characteristic.value else { return }
         Task { @MainActor in
-            let hexPreview = data.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
-            self.log(.rx, "Nhận \(data.count)B từ \(characteristic.uuid.uuidString): \(hexPreview)")
-
             if characteristic.uuid == XiaomiBLEConstants.charVersionInfoUUID {
+                let hex = data.map { String(format: "%02x", $0) }.joined(separator: " ")
+                self.log(.rx, "Phiên bản BLE (0050): \(hex)")
                 return
             }
 
-            if !self.bleProtocol.isAuthenticated,
-               let authKey = self.config.authKeyData,
-               let tx = self.writeCharacteristic {
-                if let verifyPacket = self.bleProtocol.handleBandNonceResponse(data, authKeyData: authKey) {
-                    let writeType: CBCharacteristicWriteType = tx.properties.contains(.writeWithoutResponse)
-                        ? .withoutResponse
-                        : .withResponse
-                    peripheral.writeValue(verifyPacket, for: tx, type: writeType)
-                    self.connectionState = .connected
-                    self.log(.tx, "Đã gửi HMAC-SHA256 qua \(tx.uuid.uuidString) → Kênh Vela BLE sẵn sàng!")
+            if characteristic.uuid == XiaomiBLEConstants.charV2NotifyUUID {
+                self.rxBuffer.append(contentsOf: data)
+                let packets = XiaomiFrame.drain(&self.rxBuffer)
+                if packets.isEmpty {
+                    let hex = data.prefix(12).map { String(format: "%02x", $0) }.joined(separator: " ")
+                    self.log(.rx, "← 005E (\(data.count)B): \(hex)")
+                } else {
+                    self.processIncomingPackets(packets)
                 }
             }
         }

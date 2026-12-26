@@ -16,7 +16,7 @@
             </div>
           </div>
 
-          <div class="turn-row">
+          <div class="turn-row" if="{{ !showTurnPopup }}">
             <image class="arrow-img" src="{{ arrowSrc }}"></image>
             <div class="turn-texts">
               <text class="action-tag" style="color: {{ accentColor }}" if="{{ isActive }}">{{ turnActionLabel }}</text>
@@ -389,7 +389,6 @@ export default {
 .full-map-img {
   width: 212px;
   height: 520px;
-  object-fit: cover;
 }
 
 .hud-layer {

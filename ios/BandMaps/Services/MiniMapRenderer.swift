@@ -11,8 +11,8 @@ struct MiniMapRenderer {
         let nextTurnPoint: [Int]?
     }
 
-    /// Renders a real live Apple Maps Dark Mode 160x392 JPEG snapshot (exact 212:520 Mi Band 10 aspect ratio,
-    /// 43% fewer pixels = ~2x faster BLE transfer & MCU decode!) with slim blue route polyline & compact GPS puck.
+    /// Renders a real live Apple Maps Dark Mode at EXACT native Mi Band 10 resolution (212x520 @ 1x)
+    /// so Vela LVGL blits 1:1 with zero stride mismatch! Compact quality 0.28 keeps size ~5-6KB (~0.8s over BLE).
     static func renderLiveAppleMapJPEG(
         polyline: MKPolyline?,
         userLocation: CLLocationCoordinate2D,
@@ -20,7 +20,7 @@ struct MiniMapRenderer {
         nextTurnCoordinate: CLLocationCoordinate2D?,
         zoomMeters: Double = 360
     ) async -> Data? {
-        let mapSize = CGSize(width: 160, height: 392)
+        let mapSize = CGSize(width: 212, height: 520)
         let options = MKMapSnapshotter.Options()
         options.size = mapSize
         options.scale = 1.0
@@ -78,11 +78,11 @@ struct MiniMapRenderer {
 
                 cg.saveGState()
                 UIColor(red: 0.02, green: 0.34, blue: 0.77, alpha: 1.0).setStroke()
-                path.lineWidth = 6.5
+                path.lineWidth = 8.0
                 path.stroke()
 
                 UIColor(red: 0.14, green: 0.70, blue: 1.0, alpha: 1.0).setStroke()
-                path.lineWidth = 4.2
+                path.lineWidth = 5.2
                 path.stroke()
                 cg.restoreGState()
             }
@@ -91,37 +91,37 @@ struct MiniMapRenderer {
             if let turnCoord = nextTurnCoordinate {
                 let tp = snapshot.point(for: turnCoord)
                 if tp.x >= 0 && tp.x <= mapSize.width && tp.y >= 0 && tp.y <= mapSize.height {
-                    let dot = CGRect(x: tp.x - 4, y: tp.y - 4, width: 8, height: 8)
+                    let dot = CGRect(x: tp.x - 5, y: tp.y - 5, width: 10, height: 10)
                     UIColor.white.setFill()
                     UIBezierPath(ovalIn: dot).fill()
                     UIColor.systemBlue.setStroke()
                     let ring = UIBezierPath(ovalIn: dot)
-                    ring.lineWidth = 2.0
+                    ring.lineWidth = 2.4
                     ring.stroke()
                 }
             }
 
             // Draw compact Apple/Google Maps style GPS puck at user's exact location
             let up = snapshot.point(for: userLocation)
-            let haloRect = CGRect(x: up.x - 12, y: up.y - 12, width: 24, height: 24)
+            let haloRect = CGRect(x: up.x - 15, y: up.y - 15, width: 30, height: 30)
             UIColor(red: 0.14, green: 0.70, blue: 1.0, alpha: 0.25).setFill()
             UIBezierPath(ovalIn: haloRect).fill()
 
-            let puckRect = CGRect(x: up.x - 7, y: up.y - 7, width: 14, height: 14)
+            let puckRect = CGRect(x: up.x - 9, y: up.y - 9, width: 18, height: 18)
             UIColor.white.setFill()
             UIBezierPath(ovalIn: puckRect).fill()
 
             let arrow = UIBezierPath()
-            arrow.move(to: CGPoint(x: up.x, y: up.y - 4.8))
-            arrow.addLine(to: CGPoint(x: up.x + 3.8, y: up.y + 3.5))
-            arrow.addLine(to: CGPoint(x: up.x, y: up.y + 1.5))
-            arrow.addLine(to: CGPoint(x: up.x - 3.8, y: up.y + 3.5))
+            arrow.move(to: CGPoint(x: up.x, y: up.y - 6.0))
+            arrow.addLine(to: CGPoint(x: up.x + 4.8, y: up.y + 4.4))
+            arrow.addLine(to: CGPoint(x: up.x, y: up.y + 1.8))
+            arrow.addLine(to: CGPoint(x: up.x - 4.8, y: up.y + 4.4))
             arrow.close()
             UIColor.systemBlue.setFill()
             arrow.fill()
         }
 
-        return composed.jpegData(compressionQuality: 0.30)
+        return composed.jpegData(compressionQuality: 0.28)
     }
 
     /// Renders a rich 480x420 PNG Turn Notification Card (live Apple Maps backdrop + centered big maneuver arrow + distance + road + VN speed sign)

@@ -29,17 +29,25 @@ jobs:
       - name: Build BandMaps (Release, iphoneos, unsigned)
         working-directory: ios
         run: |
+          set -o pipefail
           xcodebuild \
             -project BandMaps.xcodeproj \
             -scheme BandMaps \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
+            CODE_SIGN_STYLE=Manual \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
-            clean build
+            clean build 2>&1 | tee xcodebuild.log || {
+              echo "=== XCODEBUILD ERRORS ==="
+              grep -E "error:|BUILD FAILED" xcodebuild.log | head -n 40 | while IFS= read -r line; do
+                echo "::error::$line"
+              done
+              exit 65
+            }
 
       - name: Package Payload into BandMaps-unsigned.ipa
         working-directory: ios

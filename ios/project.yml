@@ -26,6 +26,7 @@ targets:
       - path: BandMaps
         excludes:
           - "**/.DS_Store"
+          - "Resources/Info.plist"
     settings:
       base:
         INFOPLIST_FILE: BandMaps/Resources/Info.plist
@@ -33,7 +34,7 @@ targets:
         PRODUCT_NAME: BandMaps
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_PREVIEWS: YES
-        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_STYLE: Manual
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"

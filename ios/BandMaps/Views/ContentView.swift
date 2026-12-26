@@ -39,9 +39,9 @@ struct ContentView: View {
 
                 if let route = navService.activeRoute {
                     MapPolyline(route.polyline)
-                        .stroke(.cyan.opacity(0.35), style: StrokeStyle(lineWidth: 14, lineCap: .round, lineJoin: .round))
+                        .stroke(Color.cyan.opacity(0.35), style: StrokeStyle(lineWidth: 14, lineCap: .round, lineJoin: .round))
                     MapPolyline(route.polyline)
-                        .stroke(.cyan, style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round))
+                        .stroke(Color.cyan, style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round))
                 }
 
                 if let dest = navService.selectedDestination {

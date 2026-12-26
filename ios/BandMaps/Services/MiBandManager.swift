@@ -534,6 +534,7 @@ extension MiBandManager: CBPeripheralDelegate {
                     self.massDataCharacteristic = char
                     self.log(.info, "Đã gắn TX Interconnect/MassData characteristic 0053.")
                 default:
+                    self.log(.info, "Char khác: \(char.uuid.uuidString) [props=\(char.properties.rawValue)]")
                     break
                 }
             }

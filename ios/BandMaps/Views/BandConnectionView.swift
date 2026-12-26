@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct BandConnectionView: View {
     @EnvironmentObject private var bandManager: MiBandManager
@@ -7,6 +8,8 @@ struct BandConnectionView: View {
 
     @State private var showAuthKeyGuide = false
     @State private var showShareShortcutGuide = false
+    @State private var showMiFitnessImporter = false
+    @State private var importResultMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -139,6 +142,21 @@ struct BandConnectionView: View {
 
                 // Xiaomi AuthKey & Phone ID
                 Section {
+                    Button {
+                        showMiFitnessImporter = true
+                    } label: {
+                        Label("Tự lấy AuthKey từ Tệp → Mi Fitness", systemImage: "folder.badge.gearshape")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+
+                    if let msg = importResultMessage {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundStyle(.cyan)
+                    }
+
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("AuthKey (32 ký tự Hex)")
@@ -274,6 +292,28 @@ struct BandConnectionView: View {
             }
             .navigationTitle("Kết nối Mi Band 10")
             .navigationBarTitleDisplayMode(.inline)
+            .fileImporter(
+                isPresented: $showMiFitnessImporter,
+                allowedContentTypes: [.folder, .data, .item],
+                allowsMultipleSelection: true
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    if let creds = MiFitnessKeyImporter.scan(urls: urls) {
+                        bandManager.config.authKeyHex = creds.authKeyHex
+                        if let pid = creds.phoneId {
+                            bandManager.config.phoneId = pid
+                        }
+                        bandManager.config.syncMode = .hybrid
+                        importResultMessage = "Đã lấy thành công AuthKey từ \(creds.sourceFilename)!"
+                        bandManager.log(.info, "Đã nhập AuthKey tự động từ \(creds.sourceFilename).")
+                    } else {
+                        importResultMessage = "Không tìm thấy encryptKey trong mục đã chọn. Hãy chọn thư mục 'Mi Fitness' trong 'Trên iPhone của tôi' hoặc file log/DB bên trong."
+                    }
+                case .failure(let error):
+                    importResultMessage = "Lỗi mở Tệp: \(error.localizedDescription)"
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Xong") { dismiss() }

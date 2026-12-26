@@ -26,6 +26,16 @@
           </div>
         </div>
 
+        <!-- Big Center Visual Upcoming-Turn / Overspeed Card (auto pops up on wrist when approaching turn!) -->
+        <div class="turn-popup" if="{{ showTurnPopup }}" style="background-color: {{ popupBg }}; border-color: {{ accentColor }}">
+          <div class="popup-icon-box" style="background-color: {{ popupIconBg }}">
+            <image class="popup-arrow-img" src="{{ arrowSrc }}"></image>
+          </div>
+          <text class="popup-tag" style="color: {{ accentColor }}">{{ turnActionLabel }}</text>
+          <text class="popup-dist">{{ popupMainText }}</text>
+          <text class="popup-road">{{ roadName }}</text>
+        </div>
+
         <!-- Compact Bottom Speed + ETA / Live Status Pill -->
         <div class="bottom-hud" style="background-color: {{ bottomHudBg }}; border-color: {{ accentColor }}">
           <div class="speed-group">
@@ -153,6 +163,23 @@ export default {
       if (this.alertLevel === 2) return `${base.toUpperCase()} NGAY`
       if (this.alertLevel === 1) return `Sắp ${base.toLowerCase()}`
       return base
+    },
+    showTurnPopup() {
+      return this.isActive && this.alertLevel >= 1
+    },
+    popupBg() {
+      if (this.alertLevel === 3) return 'rgba(128, 10, 16, 0.94)'
+      if (this.alertLevel === 2) return 'rgba(4, 72, 42, 0.94)'
+      return 'rgba(16, 24, 38, 0.93)'
+    },
+    popupIconBg() {
+      if (this.alertLevel === 3) return '#CC1F1A'
+      if (this.alertLevel === 2) return '#15803D'
+      return '#B45309'
+    },
+    popupMainText() {
+      if (this.alertLevel === 3) return `${this.currentSpeed}/${this.speedLimit}`
+      return this.distanceLabel
     },
     remainingLabel() {
       if (this.remainingMeters < 1000) return `${this.remainingMeters}m`
@@ -436,6 +463,54 @@ export default {
   color: #D1D5DB;
   lines: 1;
   text-overflow: ellipsis;
+}
+
+.turn-popup {
+  width: 184px;
+  border-radius: 26px;
+  border-width: 2px;
+  padding-top: 12px;
+  padding-bottom: 12px;
+  padding-left: 10px;
+  padding-right: 10px;
+  flex-direction: column;
+  align-items: center;
+}
+
+.popup-icon-box {
+  width: 82px;
+  height: 82px;
+  border-radius: 22px;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.popup-arrow-img {
+  width: 64px;
+  height: 64px;
+}
+
+.popup-tag {
+  font-size: 13px;
+  font-weight: bold;
+  lines: 1;
+  margin-bottom: 2px;
+}
+
+.popup-dist {
+  font-size: 28px;
+  font-weight: bold;
+  color: #FFFFFF;
+  lines: 1;
+}
+
+.popup-road {
+  font-size: 12px;
+  color: #E5E7EB;
+  lines: 1;
+  text-overflow: ellipsis;
+  margin-top: 2px;
 }
 
 .bottom-hud {

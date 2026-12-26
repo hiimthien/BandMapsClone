@@ -706,6 +706,7 @@ struct ContentView: View {
     private func startSimulatedNavigation() {
         let coords = navService.activeRouteCoordinates
         guard coords.count >= 2 else { return }
+        locationManager.startUpdating(backgroundEnabled: true)
         navService.startNavigation()
         if let dest = navService.selectedDestination, let route = navService.activeRoute {
             voiceService.announceRouteStart(

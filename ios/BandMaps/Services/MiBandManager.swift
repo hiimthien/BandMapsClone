@@ -254,9 +254,10 @@ final class MiBandManager: NSObject, ObservableObject {
             sendPayloadToVelaAppIfReady(payload)
         }
 
+        // When BLE is connected to Mi Band 10, NEVER spam iOS notifications on top of the watch map —
+        // render the visual upcoming-turn alert card directly inside BandMaps on the wrist!
         let shouldUseANCS = (config.syncMode == .ancsFallback) ||
-            (config.syncMode == .hybrid && connectionState != .connected) ||
-            (isActive && shouldPulseVibration)
+            (config.syncMode == .hybrid && connectionState != .connected)
         if shouldUseANCS && isActive {
             sendViaANCSIfMeaningful(
                 maneuver: maneuver,

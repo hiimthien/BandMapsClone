@@ -15,6 +15,7 @@ workflows:
           xcodegen generate
       - name: Build BandMaps (Release, iphoneos, unsigned)
         script: |
+          set -o pipefail
           cd ios
           xcodebuild \
             -project BandMaps.xcodeproj \
@@ -27,7 +28,11 @@ workflows:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
-            clean build
+            clean build 2>&1 | tee xcodebuild.log || {
+              echo "================ XCODEBUILD ERRORS ================"
+              grep -E "error:|BUILD FAILED" xcodebuild.log | tail -n 35
+              exit 65
+            }
       - name: Package Payload into BandMaps-unsigned.ipa
         script: |
           cd ios

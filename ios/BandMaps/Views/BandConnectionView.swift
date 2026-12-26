@@ -83,7 +83,7 @@ struct BandConnectionView: View {
                                                     .font(.caption2.bold())
                                                     .padding(.horizontal, 6)
                                                     .padding(.vertical, 2)
-                                                    .background(.green.opacity(0.2), in: Capsule())
+                                                    .background(Color.green.opacity(0.2), in: Capsule())
                                                     .foregroundStyle(.green)
                                             }
                                         }

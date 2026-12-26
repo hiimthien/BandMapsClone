@@ -66,7 +66,7 @@ struct ContentView: View {
                             Image(systemName: "mappin.circle.fill")
                                 .font(.title2)
                                 .foregroundStyle(.orange)
-                                .background(.black.opacity(0.6), in: Circle())
+                                .background(Color.black.opacity(0.6), in: Circle())
                         }
                     }
                 }
@@ -95,7 +95,7 @@ struct ContentView: View {
                         .font(.caption.bold())
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(.cyan.opacity(0.9), in: Capsule())
+                        .background(Color.cyan.opacity(0.9), in: Capsule())
                         .foregroundStyle(.black)
                         .padding(.top, 8)
                         .transition(.move(edge: .top).combined(with: .opacity))
@@ -132,7 +132,7 @@ struct ContentView: View {
                                     .font(.headline)
                                     .frame(width: 44, height: 44)
                                     .background(.ultraThinMaterial, in: Circle())
-                                    .foregroundStyle(bandManager.config.sunlightHighContrast ? .yellow : .white)
+                                    .foregroundStyle(bandManager.config.sunlightHighContrast ? Color.yellow : Color.white)
                             }
 
                             Button {
@@ -211,7 +211,7 @@ struct ContentView: View {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.cyan)
                         Text(navService.selectedDestination?.name ?? "Tìm điểm đến hoặc dán link Maps...")
-                            .foregroundStyle(navService.selectedDestination == nil ? .secondary : .primary)
+                            .foregroundStyle(navService.selectedDestination == nil ? Color.secondary : Color.primary)
                             .lineLimit(1)
                         Spacer()
                     }
@@ -294,7 +294,7 @@ struct ContentView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
+                    .background(Color.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
             }
         }
     }
@@ -310,7 +310,7 @@ struct ContentView: View {
                         .frame(width: 60, height: 60)
                     Image(systemName: navService.currentManeuver.sfSymbolName)
                         .font(.system(size: 30, weight: .bold))
-                        .foregroundStyle(isOverspeeding ? .white : .cyan)
+                        .foregroundStyle(isOverspeeding ? Color.white : Color.cyan)
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -330,7 +330,7 @@ struct ContentView: View {
 
                     Text(navService.nextRoadName.isEmpty ? navService.nextInstruction : navService.nextRoadName)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(Color.white.opacity(0.92))
                         .lineLimit(1)
 
                     if navService.isOffRoute {
@@ -349,7 +349,7 @@ struct ContentView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 22)
-                    .stroke(.white.opacity(0.14), lineWidth: 1)
+                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
             )
             .shadow(color: .black.opacity(0.45), radius: 12, y: 6)
 
@@ -358,7 +358,7 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     Text("Sau đó")
                         .font(.caption2.bold())
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(Color.white.opacity(0.75))
                     Image(systemName: nextAfter.sfSymbolName)
                         .font(.caption.bold())
                         .foregroundStyle(.yellow)
@@ -400,10 +400,10 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 Text("\(Int(locationManager.speedKmh.rounded()))")
                     .font(.system(size: 26, weight: .black, design: .rounded))
-                    .foregroundStyle(isOverspeeding ? .white : .cyan)
+                    .foregroundStyle(isOverspeeding ? Color.white : Color.cyan)
                 Text("km/h")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .foregroundStyle(Color.white.opacity(0.75))
             }
             .frame(width: 60, height: 56)
             .background(
@@ -412,7 +412,7 @@ struct ContentView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 16)
-                    .stroke(isOverspeeding ? .white : .white.opacity(0.18), lineWidth: 1.5)
+                    .stroke(isOverspeeding ? Color.white : Color.white.opacity(0.18), lineWidth: 1.5)
             )
             .onTapGesture {
                 showSpeedOverrideDialog = true
@@ -493,7 +493,7 @@ struct ContentView: View {
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 12)
-                                        .stroke(navService.selectedRouteIndex == index ? Color.cyan : .clear, lineWidth: 1.5)
+                                        .stroke(navService.selectedRouteIndex == index ? Color.cyan : Color.clear, lineWidth: 1.5)
                                 )
                             }
                             .foregroundStyle(.white)
@@ -521,7 +521,7 @@ struct ContentView: View {
                         .font(.subheadline.bold())
                         .padding(.horizontal, 14)
                         .padding(.vertical, 13)
-                        .background(.purple.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
+                        .background(Color.purple.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
                         .foregroundStyle(.white)
                 }
             }
@@ -556,8 +556,8 @@ struct ContentView: View {
                 Image(systemName: voiceService.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.headline)
                     .frame(width: 42, height: 42)
-                    .background(.white.opacity(0.12), in: Circle())
-                    .foregroundStyle(voiceService.isMuted ? .secondary : .cyan)
+                    .background(Color.white.opacity(0.12), in: Circle())
+                    .foregroundStyle(voiceService.isMuted ? Color.secondary : Color.cyan)
             }
 
             Button {
@@ -566,7 +566,7 @@ struct ContentView: View {
                 Image(systemName: "gearshape.fill")
                     .font(.headline)
                     .frame(width: 42, height: 42)
-                    .background(.white.opacity(0.12), in: Circle())
+                    .background(Color.white.opacity(0.12), in: Circle())
                     .foregroundStyle(.white)
             }
 

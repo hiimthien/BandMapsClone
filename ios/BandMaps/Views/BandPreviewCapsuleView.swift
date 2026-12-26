@@ -71,7 +71,7 @@ struct BandPreviewCapsuleView: View {
                     HStack {
                         Text(Self.currentTimeString())
                             .font(.system(size: 16, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white.opacity(0.9))
+                            .foregroundStyle(Color.white.opacity(0.9))
                         Spacer()
                         if payload.lim > 0 {
                             ZStack {
@@ -101,14 +101,14 @@ struct BandPreviewCapsuleView: View {
                                 VStack(spacing: 2) {
                                     Text("SAU ĐÓ")
                                         .font(.system(size: 8, weight: .black))
-                                        .foregroundStyle(.white.opacity(0.7))
+                                        .foregroundStyle(Color.white.opacity(0.7))
                                     Image(systemName: nextM.sfSymbolName)
                                         .font(.system(size: 18, weight: .bold))
                                         .foregroundStyle(.yellow)
                                 }
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 4)
-                                .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                                .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                             }
                         }
 
@@ -120,7 +120,7 @@ struct BandPreviewCapsuleView: View {
 
                         Text(payload.road.isEmpty ? maneuver.shortVietnameseLabel : payload.road)
                             .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.92))
+                            .foregroundStyle(Color.white.opacity(0.92))
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .padding(.horizontal, 12)
@@ -145,7 +145,7 @@ struct BandPreviewCapsuleView: View {
                                 grid.move(to: CGPoint(x: 0, y: y))
                                 grid.addLine(to: CGPoint(x: size.width, y: y))
                             }
-                            context.stroke(grid, with: .color(.white.opacity(isSunlightMode ? 0.14 : 0.06)), lineWidth: 1)
+                            context.stroke(grid, with: .color(Color.white.opacity(isSunlightMode ? 0.14 : 0.06)), lineWidth: 1)
 
                             if payload.pts.count >= 2 {
                                 var routePath = Path()
@@ -199,7 +199,7 @@ struct BandPreviewCapsuleView: View {
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule()
-                                    .fill(.white.opacity(0.18))
+                                    .fill(Color.white.opacity(0.18))
                                 Capsule()
                                     .fill(accentColor)
                                     .frame(width: geo.size.width * CGFloat(max(4, min(100, payload.prg))) / 100.0)
@@ -213,10 +213,10 @@ struct BandPreviewCapsuleView: View {
                         HStack(alignment: .firstTextBaseline, spacing: 2) {
                             Text("\(payload.spd)")
                                 .font(.system(size: 27, weight: .black, design: .rounded))
-                                .foregroundStyle(alertLevel == .overspeed ? .red : .white)
+                                .foregroundStyle(alertLevel == .overspeed ? Color.red : Color.white)
                             Text("km/h")
                                 .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.7))
+                                .foregroundStyle(Color.white.opacity(0.7))
                         }
 
                         Spacer()
@@ -228,7 +228,7 @@ struct BandPreviewCapsuleView: View {
                                     .foregroundStyle(.green)
                                 Text(formatBandDistance(payload.rem))
                                     .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.75))
+                                    .foregroundStyle(Color.white.opacity(0.75))
                             }
                         }
                     }

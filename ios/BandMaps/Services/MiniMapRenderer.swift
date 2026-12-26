@@ -123,6 +123,193 @@ struct MiniMapRenderer {
         return composed.jpegData(compressionQuality: 0.34)
     }
 
+    /// Renders a rich 480x420 PNG Turn Notification Card (live Apple Maps backdrop + centered big maneuver arrow + distance + road + VN speed sign)
+    /// for iOS Lock Screen / Banner `UNNotificationAttachment` so turn alerts show crisp turn graphics in both thumbnail and expanded view.
+    static func renderTurnNotificationPNG(
+        maneuver: ManeuverType,
+        distanceMeters: Int,
+        roadName: String,
+        alert: BandAlertLevel,
+        speedKmh: Int,
+        limitKmh: Int,
+        liveMapBackground: UIImage?
+    ) -> Data? {
+        let size = CGSize(width: 480, height: 420)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+
+        let image = renderer.image { ctx in
+            let cg = ctx.cgContext
+
+            // 1. Dark navigation background (or live Apple Maps snapshot with dark readability scrim)
+            UIColor(red: 0.06, green: 0.09, blue: 0.15, alpha: 1.0).setFill()
+            cg.fill(CGRect(origin: .zero, size: size))
+
+            if let mapImg = liveMapBackground {
+                let scale = max(size.width / mapImg.size.width, size.height / mapImg.size.height)
+                let drawW = mapImg.size.width * scale
+                let drawH = mapImg.size.height * scale
+                let drawRect = CGRect(
+                    x: (size.width - drawW) * 0.5,
+                    y: (size.height - drawH) * 0.5,
+                    width: drawW,
+                    height: drawH
+                )
+                mapImg.draw(in: drawRect)
+                UIColor(red: 0.04, green: 0.07, blue: 0.12, alpha: 0.62).setFill()
+                cg.fill(CGRect(origin: .zero, size: size))
+            } else {
+                // Tactical dark street grid + glowing cyan preview route curve for the upcoming turn
+                UIColor(red: 0.14, green: 0.20, blue: 0.30, alpha: 0.90).setStroke()
+                cg.setLineWidth(14)
+                for y in [95.0, 210.0, 325.0] {
+                    cg.move(to: CGPoint(x: 0, y: y))
+                    cg.addLine(to: CGPoint(x: size.width, y: y))
+                }
+                for x in [120.0, 240.0, 360.0] {
+                    cg.move(to: CGPoint(x: x, y: 0))
+                    cg.addLine(to: CGPoint(x: x, y: size.height))
+                }
+                cg.strokePath()
+
+                let routePath = UIBezierPath()
+                routePath.lineCapStyle = .round
+                routePath.lineJoinStyle = .round
+                routePath.move(to: CGPoint(x: 240, y: 415))
+                routePath.addLine(to: CGPoint(x: 240, y: 210))
+                switch maneuver {
+                case .turnRight, .slightRight, .sharpRight:
+                    routePath.addLine(to: CGPoint(x: 465, y: 210))
+                case .turnLeft, .slightLeft, .sharpLeft:
+                    routePath.addLine(to: CGPoint(x: 15, y: 210))
+                case .uTurn:
+                    routePath.addCurve(
+                        to: CGPoint(x: 330, y: 210),
+                        controlPoint1: CGPoint(x: 240, y: 120),
+                        controlPoint2: CGPoint(x: 330, y: 120)
+                    )
+                    routePath.addLine(to: CGPoint(x: 330, y: 390))
+                default:
+                    routePath.addLine(to: CGPoint(x: 240, y: 15))
+                }
+                UIColor(red: 0.14, green: 0.70, blue: 1.0, alpha: 0.32).setStroke()
+                routePath.lineWidth = 26
+                routePath.stroke()
+                UIColor(red: 0.14, green: 0.78, blue: 1.0, alpha: 1.0).setStroke()
+                routePath.lineWidth = 11
+                routePath.stroke()
+            }
+
+            // 2. Urgency palette
+            let accentColor: UIColor
+            let badgeBg: UIColor
+            switch alert {
+            case .overspeed:
+                accentColor = UIColor(red: 1.0, green: 0.27, blue: 0.23, alpha: 1.0)
+                badgeBg = UIColor(red: 0.72, green: 0.08, blue: 0.10, alpha: 0.96)
+            case .imminentTurn:
+                accentColor = UIColor(red: 0.19, green: 0.82, blue: 0.35, alpha: 1.0)
+                badgeBg = UIColor(red: 0.04, green: 0.48, blue: 0.24, alpha: 0.96)
+            case .approachingTurn:
+                accentColor = UIColor(red: 1.0, green: 0.62, blue: 0.04, alpha: 1.0)
+                badgeBg = UIColor(red: 0.68, green: 0.36, blue: 0.02, alpha: 0.96)
+            case .normal:
+                accentColor = UIColor(red: 0.14, green: 0.72, blue: 1.0, alpha: 1.0)
+                badgeBg = UIColor(red: 0.03, green: 0.38, blue: 0.68, alpha: 0.96)
+            }
+
+            // 3. Top-Center Hero Maneuver Shield (framed perfectly inside both square Lock Screen thumbnail & expanded card)
+            let shieldRect = CGRect(x: 150, y: 26, width: 180, height: 180)
+            let shieldPath = UIBezierPath(roundedRect: shieldRect, cornerRadius: 38)
+            badgeBg.setFill()
+            shieldPath.fill()
+            accentColor.setStroke()
+            shieldPath.lineWidth = 6
+            shieldPath.stroke()
+
+            let symConfig = UIImage.SymbolConfiguration(pointSize: 94, weight: .bold)
+            if let sym = UIImage(systemName: maneuver.sfSymbolName, withConfiguration: symConfig)?
+                .withTintColor(.white, renderingMode: .alwaysOriginal) {
+                let symSize = sym.size
+                let symRect = CGRect(
+                    x: shieldRect.midX - symSize.width * 0.5,
+                    y: shieldRect.midY - symSize.height * 0.5,
+                    width: symSize.width,
+                    height: symSize.height
+                )
+                sym.draw(in: symRect)
+            }
+
+            // 4. Vietnam Speed Limit Road Sign (top-right corner)
+            if limitKmh > 0 {
+                let signRect = CGRect(x: 384, y: 28, width: 68, height: 68)
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: signRect).fill()
+                UIColor.systemRed.setStroke()
+                let ring = UIBezierPath(ovalIn: signRect.insetBy(dx: 4, dy: 4))
+                ring.lineWidth = 8
+                ring.stroke()
+
+                let limStr = "\(limitKmh)"
+                let limAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 26, weight: .black),
+                    .foregroundColor: UIColor.black
+                ]
+                let limSize = (limStr as NSString).size(withAttributes: limAttrs)
+                (limStr as NSString).draw(
+                    at: CGPoint(x: signRect.midX - limSize.width * 0.5, y: signRect.midY - limSize.height * 0.5),
+                    withAttributes: limAttrs
+                )
+            }
+
+            // 5. Bottom Turn Info Card
+            let cardRect = CGRect(x: 24, y: 224, width: 432, height: 172)
+            let cardPath = UIBezierPath(roundedRect: cardRect, cornerRadius: 26)
+            UIColor(red: 0.05, green: 0.08, blue: 0.14, alpha: 0.90).setFill()
+            cardPath.fill()
+            accentColor.withAlphaComponent(0.75).setStroke()
+            cardPath.lineWidth = 2.5
+            cardPath.stroke()
+
+            let centerStyle = NSMutableParagraphStyle()
+            centerStyle.alignment = .center
+            centerStyle.lineBreakMode = .byTruncatingTail
+
+            let distText = distanceMeters >= 1000
+                ? String(format: "%.1f km", Double(distanceMeters) / 1000.0)
+                : "\(distanceMeters) m"
+            let actionTitle = alert == .overspeed
+                ? "QUÁ TỐC ĐỘ • \(speedKmh)/\(limitKmh) km/h"
+                : "SẮP \(maneuver.shortVietnameseLabel.uppercased())"
+
+            let tagAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 22, weight: .heavy),
+                .foregroundColor: accentColor,
+                .paragraphStyle: centerStyle
+            ]
+            (actionTitle as NSString).draw(in: CGRect(x: 36, y: 240, width: 408, height: 30), withAttributes: tagAttrs)
+
+            let distAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 56, weight: .black),
+                .foregroundColor: UIColor.white,
+                .paragraphStyle: centerStyle
+            ]
+            (distText as NSString).draw(in: CGRect(x: 36, y: 274, width: 408, height: 66), withAttributes: distAttrs)
+
+            let roadDisplay = roadName.isEmpty ? "Tiếp tục theo lộ trình" : roadName
+            let roadAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 24, weight: .semibold),
+                .foregroundColor: UIColor(white: 0.86, alpha: 1.0),
+                .paragraphStyle: centerStyle
+            ]
+            (roadDisplay as NSString).draw(in: CGRect(x: 40, y: 346, width: 400, height: 34), withAttributes: roadAttrs)
+        }
+
+        return image.pngData()
+    }
+
     /// Projects geographic coordinates around `userLocation` rotated by `headingDegrees` (heading-up)
     static func projectRoute(
         polyline: MKPolyline?,

@@ -1,6 +1,7 @@
 import Foundation
 import CoreBluetooth
 import UserNotifications
+import UniformTypeIdentifiers
 import UIKit
 
 enum BandConnectionState: String {
@@ -254,7 +255,8 @@ final class MiBandManager: NSObject, ObservableObject {
         }
 
         let shouldUseANCS = (config.syncMode == .ancsFallback) ||
-            (config.syncMode == .hybrid && connectionState != .connected)
+            (config.syncMode == .hybrid && connectionState != .connected) ||
+            (isActive && shouldPulseVibration)
         if shouldUseANCS && isActive {
             sendViaANCSIfMeaningful(
                 maneuver: maneuver,
@@ -292,18 +294,30 @@ final class MiBandManager: NSObject, ObservableObject {
         sendLocalANCSNotification(
             title: "→ Rẽ phải sau 80m • Đ. Nguyễn Huệ",
             body: "BandMaps → Mi Band 10 (58/50 km/h)",
+            maneuver: .turnRight,
+            distanceMeters: 80,
+            roadName: "Đ. Nguyễn Huệ",
+            alert: .approachingTurn,
+            speedKmh: 58,
+            limitKmh: 50,
             delaySeconds: nil
         )
-        log(.tx, "Đã gửi gói kiểm tra tới Mi Band 10 (BLE + ANCS).")
+        log(.tx, "Đã gửi gói kiểm tra (kèm ảnh sắp rẽ) tới Mi Band 10 & iPhone.")
     }
 
     func sendDelayedLockScreenTestAlert(delaySeconds: TimeInterval = 5) {
         sendLocalANCSNotification(
             title: "→ Rẽ phải sau 100m • Đường Số 1",
-            body: "BandMaps đang kết nối Mi Band 10 thành công!",
+            body: "Sắp rẽ phải vào Đường Số 1 • Giới hạn 50 km/h",
+            maneuver: .turnRight,
+            distanceMeters: 100,
+            roadName: "Đường Số 1",
+            alert: .approachingTurn,
+            speedKmh: 42,
+            limitKmh: 50,
             delaySeconds: delaySeconds
         )
-        log(.tx, "Đã hẹn gửi thông báo test sau \(Int(delaySeconds)) giây — hãy khóa màn hình iPhone ngay!")
+        log(.tx, "Đã hẹn gửi thông báo ảnh sắp rẽ sau \(Int(delaySeconds)) giây — hãy khóa màn hình iPhone ngay!")
     }
 
     /// Streams a real 212x520 Apple Maps JPEG snapshot to Mi Band 10 `com.bandmaps.vela` in ACK-paced Base64 JSON chunks
@@ -681,10 +695,30 @@ final class MiBandManager: NSObject, ObservableObject {
             title = "\(arrow) \(maneuver.shortVietnameseLabel) sau \(distanceMeters)m"
             body = roadName.isEmpty ? "Tiếp tục theo lộ trình" : roadName
         }
-        sendLocalANCSNotification(title: title, body: body, delaySeconds: nil)
+        sendLocalANCSNotification(
+            title: title,
+            body: body,
+            maneuver: maneuver,
+            distanceMeters: distanceMeters,
+            roadName: roadName,
+            alert: alert,
+            speedKmh: speedKmh,
+            limitKmh: limitKmh,
+            delaySeconds: nil
+        )
     }
 
-    private func sendLocalANCSNotification(title: String, body: String, delaySeconds: TimeInterval?) {
+    private func sendLocalANCSNotification(
+        title: String,
+        body: String,
+        maneuver: ManeuverType,
+        distanceMeters: Int,
+        roadName: String,
+        alert: BandAlertLevel,
+        speedKmh: Int,
+        limitKmh: Int,
+        delaySeconds: TimeInterval?
+    ) {
         let center = UNUserNotificationCenter.current()
         center.removeAllDeliveredNotifications()
 
@@ -693,6 +727,28 @@ final class MiBandManager: NSObject, ObservableObject {
         content.body = body
         content.sound = .default
         content.interruptionLevel = .active
+
+        // Attach crisp visual Turn Card PNG (upcoming turn arrow + mini-map + distance + speed limit sign)
+        if let pngData = MiniMapRenderer.renderTurnNotificationPNG(
+            maneuver: maneuver,
+            distanceMeters: distanceMeters,
+            roadName: roadName,
+            alert: alert,
+            speedKmh: speedKmh,
+            limitKmh: limitKmh,
+            liveMapBackground: liveMapSnapshotImage
+        ) {
+            let tmpURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bandmaps_turn_\(UUID().uuidString).png")
+            if (try? pngData.write(to: tmpURL)) != nil,
+               let attachment = try? UNNotificationAttachment(
+                   identifier: "turn-card",
+                   url: tmpURL,
+                   options: [UNNotificationAttachmentOptionsTypeHintKey: UTType.png.identifier]
+               ) {
+                content.attachments = [attachment]
+            }
+        }
 
         let trigger: UNNotificationTrigger?
         if let delay = delaySeconds, delay > 0 {

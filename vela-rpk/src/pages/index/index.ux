@@ -285,9 +285,9 @@ export default {
   },
 
   handleLiveMapChunk(pkt) {
-    // Drop stale chunks from older frames to keep RAM & CPU ultra-light on Mi Band 10
-    if (pkt.id < this.imgId) return
-    if (pkt.id > this.imgId) {
+    // Accept newer frames OR fresh session frames (chunk 0) when iPhone app restarts
+    if (pkt.id !== this.imgId) {
+      if (pkt.id < this.imgId && pkt.i !== 0) return
       this.imgId = pkt.id
       this.imgTotal = pkt.n
       this.imgReceived = 0

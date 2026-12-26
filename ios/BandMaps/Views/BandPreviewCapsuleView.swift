@@ -196,6 +196,12 @@ struct BandPreviewCapsuleView: View {
                                 .frame(width: 36)
 
                             VStack(alignment: .leading, spacing: 1) {
+                                if let exitNum = payload.ex, exitNum > 0, payload.act == 1 {
+                                    Text("LỐI RA \(exitNum)")
+                                        .font(.system(size: 10, weight: .black))
+                                        .foregroundStyle(Color.orange)
+                                        .lineLimit(1)
+                                }
                                 Text(payload.act == 1 ? formatBandDistance(payload.dist) : "Sẵn sàng")
                                     .font(.system(size: 22, weight: .black, design: .rounded))
                                     .foregroundStyle(Color.white)
@@ -275,9 +281,13 @@ struct BandPreviewCapsuleView: View {
         return String(format: "%.1f km", Double(meters) / 1000.0)
     }
 
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
     private static func currentTimeString() -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: Date())
+        timeFormatter.string(from: Date())
     }
 }

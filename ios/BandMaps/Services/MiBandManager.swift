@@ -64,7 +64,8 @@ final class MiBandManager: NSObject, ObservableObject {
     private let maxInFlightFrames = 2
     private var ackWatchdogTask: Task<Void, Never>?
     private var sessionOpened = false
-    private var liveMapImageId: Int = 0
+    private var userRequestedDisconnect = false
+    private var liveMapImageId: Int = Int(Date().timeIntervalSince1970) % 100_000
     private var lastLiveMapPushDate: Date = .distantPast
 
     private var sequenceNumber: Int = 0
@@ -145,6 +146,7 @@ final class MiBandManager: NSObject, ObservableObject {
 
     func connect(to device: DiscoveredBandPeripheral) {
         stopScan()
+        userRequestedDisconnect = false
         resetTransportState()
 
         connectedPeripheral = device.peripheral
@@ -159,6 +161,7 @@ final class MiBandManager: NSObject, ObservableObject {
     }
 
     func disconnect() {
+        userRequestedDisconnect = true
         if let peripheral = connectedPeripheral {
             centralManager.cancelPeripheralConnection(peripheral)
         }
@@ -862,6 +865,25 @@ extension MiBandManager: CBCentralManagerDelegate {
                 self.log(.info, "CoreBluetooth đã sẵn sàng trên iPhone.")
                 if self.connectionState == .bluetoothOff {
                     self.connectionState = self.config.syncMode == .ancsFallback ? .ancsOnly : .disconnected
+                }
+                // Auto-reconnect to previously paired Mi Band 10 on app launch if AuthKey is configured
+                if !self.userRequestedDisconnect,
+                   self.connectedPeripheral == nil,
+                   self.config.isAuthKeyValid,
+                   self.config.syncMode != .ancsFallback,
+                   let uuidStr = self.config.savedPeripheralUUID,
+                   let uuid = UUID(uuidString: uuidStr),
+                   let known = central.retrievePeripherals(withIdentifiers: [uuid]).first {
+                    let item = DiscoveredBandPeripheral(
+                        id: known.identifier,
+                        name: known.name ?? self.config.savedPeripheralName ?? "Xiaomi Smart Band 10",
+                        rssi: -50,
+                        isAlreadyPairedWithSystem: true,
+                        peripheral: known
+                    )
+                    self.upsertDiscovered(peripheral: known, rssi: -50, alreadyPaired: true)
+                    self.log(.info, "Tự động kết nối lại \(item.name)...")
+                    self.connect(to: item)
                 }
             case .poweredOff:
                 self.connectionState = .bluetoothOff

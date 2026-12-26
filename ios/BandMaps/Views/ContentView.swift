@@ -521,7 +521,8 @@ struct ContentView: View {
                     HStack(spacing: 8) {
                         ForEach(Array(navService.availableRoutes.enumerated()), id: \.offset) { index, route in
                             Button {
-                                navService.selectedRouteIndex = index
+                                navService.selectRoute(at: index)
+                                pushCurrentMapAndTelemetry(force: true)
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Tuyến \(index + 1)")

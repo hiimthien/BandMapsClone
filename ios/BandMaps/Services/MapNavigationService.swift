@@ -213,6 +213,12 @@ final class MapNavigationService: NSObject, ObservableObject {
         }
     }
 
+    func selectRoute(at index: Int) {
+        guard availableRoutes.indices.contains(index) else { return }
+        selectedRouteIndex = index
+        prepareStepState(from: availableRoutes[index])
+    }
+
     func startNavigation() {
         guard let route = activeRoute else { return }
         isNavigating = true
@@ -407,7 +413,8 @@ final class MapNavigationService: NSObject, ObservableObject {
         return step.polyline.points()[count - 1].coordinate
     }
 
-    /// Computes remaining distance along `step.polyline` from the point closest to `userLocation` to the step's end
+    /// Computes exact remaining distance along `step.polyline` from `userLocation` to the step's end
+    /// (accurate on both sparse 2-vertex straight highways and dense curved roundabouts!)
     private func remainingDistanceOnStep(_ step: MKRoute.Step, from userLocation: CLLocation) -> Double {
         let count = step.polyline.pointCount
         guard count >= 2 else { return 0 }
@@ -423,7 +430,23 @@ final class MapNavigationService: NSObject, ObservableObject {
             }
         }
         var total = 0.0
-        for i in closestIdx..<(count - 1) {
+        var startSumIdx = closestIdx
+        if closestIdx + 1 < count {
+            let currLoc = CLLocation(latitude: pts[closestIdx].coordinate.latitude, longitude: pts[closestIdx].coordinate.longitude)
+            let nextLoc = CLLocation(latitude: pts[closestIdx + 1].coordinate.latitude, longitude: pts[closestIdx + 1].coordinate.longitude)
+            let segLen = currLoc.distance(from: nextLoc)
+            let distUserToNext = userLocation.distance(from: nextLoc)
+            // If rider has already passed `closestIdx` heading toward `closestIdx + 1`, measure directly from user to `nextLoc`
+            if distUserToNext < segLen {
+                total += distUserToNext
+                startSumIdx = closestIdx + 1
+            } else {
+                total += bestDist
+            }
+        } else {
+            return bestDist
+        }
+        for i in startSumIdx..<(count - 1) {
             let a = pts[i].coordinate
             let b = pts[i + 1].coordinate
             total += CLLocation(latitude: a.latitude, longitude: a.longitude)

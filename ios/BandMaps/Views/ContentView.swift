@@ -176,6 +176,7 @@ struct ContentView: View {
                             BandPreviewCapsuleView(
                                 payload: bandManager.latestPayload,
                                 liveMapImage: bandManager.liveMapSnapshotImage,
+                                drawOverlayPuck: bandManager.watchSupportsLiveOverlay,
                                 scale: 0.44
                             )
                                 .onTapGesture {
@@ -1057,6 +1058,7 @@ struct ContentView: View {
             : max(320, Double(bandManager.config.miniMapZoomMeters))
         let panFwd = watchPanForwardMeters
         let panRight = watchPanRightMeters
+        let drawBakedPuck = !bandManager.watchSupportsLiveOverlay
         Task {
             defer { isRenderingSnapshot = false }
             if let snap = await MiniMapRenderer.renderLiveAppleMapSnapshot(
@@ -1066,7 +1068,8 @@ struct ContentView: View {
                 nextTurnCoordinate: turnCoord,
                 zoomMeters: zoomM,
                 panForwardMeters: panFwd,
-                panRightMeters: panRight
+                panRightMeters: panRight,
+                drawBakedPuck: drawBakedPuck
             ) {
                 bandManager.pushLiveMapSnapshotIfDue(snap, force: force)
             }

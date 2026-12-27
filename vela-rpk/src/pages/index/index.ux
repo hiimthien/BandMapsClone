@@ -309,7 +309,7 @@ export default {
   },
 
   requestSyncFromPhone() {
-    this.sendWatchCommand({ req: 'sync' })
+    this.sendWatchCommand({ req: 'sync', v: 13 })
   },
 
   onTouchStart(e) {

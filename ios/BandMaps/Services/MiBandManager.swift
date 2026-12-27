@@ -37,6 +37,9 @@ final class MiBandManager: NSObject, ObservableObject {
     @Published var latestPayload: BandNavigationPayload = .idle
     @Published var liveMapSnapshotImage: UIImage?
     @Published var isVelaAppReady: Bool = false
+    /// Auto-enabled when Mi Band 10 reports Vela QuickApp v13+ (`{"req":"sync","v":13}`);
+    /// stays false for existing <= v1.0.12 so Sideloadly-only updates work with zero AstroBox reinstall!
+    @Published var watchSupportsLiveOverlay: Bool = false
     @Published var packetsSentCount: Int = 0
     @Published var lastSyncTimestamp: Date?
     @Published var logs: [BLELogEntry] = []
@@ -194,6 +197,7 @@ final class MiBandManager: NSObject, ObservableObject {
         inFlightFrames.removeAll()
         sessionOpened = false
         isVelaAppReady = false
+        watchSupportsLiveOverlay = false
         bleProtocol.resetSession()
     }
 
@@ -242,7 +246,7 @@ final class MiBandManager: NSObject, ObservableObject {
         var motionOy: Int? = nil
         var motionPx: Int? = nil
         var motionPy: Int? = nil
-        if let coord = currentCoordinate, let anchor = activeMapAnchor {
+        if watchSupportsLiveOverlay, let coord = currentCoordinate, let anchor = activeMapAnchor {
             let delta = MiniMapRenderer.computeLiveMotion(currentLocation: coord, anchor: anchor)
             motionMid = anchor.imageId
             motionOx = delta.mapOffX
@@ -744,18 +748,23 @@ final class MiBandManager: NSObject, ObservableObject {
 
         case (20, 9): // SEND_WEAR_MESSAGE: QuickApp sent a sync / pan / center command
             if let raw = XiaomiBLEProtocol.parseWearMessageContent(from: body),
-               let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
-               let req = obj["req"] as? String {
-                if req == "pan" {
-                    let dx = (obj["dx"] as? Int) ?? 0
-                    let dy = (obj["dy"] as? Int) ?? 0
-                    log(.rx, "← Mi Band 10 kéo map (dx=\(dx), dy=\(dy)).")
-                    onBandMapCommand?(.pan(dx: dx, dy: dy))
-                    return
-                } else if req == "center" {
-                    log(.rx, "← Mi Band 10 về giữa vị trí GPS.")
-                    onBandMapCommand?(.center)
-                    return
+               let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
+                if let ver = obj["v"] as? Int, ver >= 13, !watchSupportsLiveOverlay {
+                    watchSupportsLiveOverlay = true
+                    log(.rx, "← Mi Band 10 hỗ trợ bản đồ trượt mượt 3Hz (v\(ver))!")
+                }
+                if let req = obj["req"] as? String {
+                    if req == "pan" {
+                        let dx = (obj["dx"] as? Int) ?? 0
+                        let dy = (obj["dy"] as? Int) ?? 0
+                        log(.rx, "← Mi Band 10 kéo map (dx=\(dx), dy=\(dy)).")
+                        onBandMapCommand?(.pan(dx: dx, dy: dy))
+                        return
+                    } else if req == "center" {
+                        log(.rx, "← Mi Band 10 về giữa vị trí GPS.")
+                        onBandMapCommand?(.center)
+                        return
+                    }
                 }
             }
             log(.rx, "← Mi Band 10 yêu cầu làm mới bản đồ.")

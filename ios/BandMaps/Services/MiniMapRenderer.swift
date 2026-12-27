@@ -81,7 +81,8 @@ struct MiniMapRenderer {
         nextTurnCoordinate: CLLocationCoordinate2D?,
         zoomMeters: Double = 360,
         panForwardMeters: Double = 0,
-        panRightMeters: Double = 0
+        panRightMeters: Double = 0,
+        drawBakedPuck: Bool = true
     ) async -> LiveMapSnapshot? {
         let mapSize = CGSize(width: 212, height: 520)
         let options = MKMapSnapshotter.Options()
@@ -174,7 +175,26 @@ struct MiniMapRenderer {
                     ring.stroke()
                 }
             }
-            // Note: Live GPS puck is rendered as a smooth hardware overlay on Mi Band 10 (not statically baked!)
+            // Draw baked GPS puck when watch runs <= v1.0.12 (.rpk without AstroBox update);
+            // skip when watch reports v13 live overlay so chevron moves smoothly at ~3 Hz!
+            if drawBakedPuck {
+                let haloRect = CGRect(x: up.x - 15, y: up.y - 15, width: 30, height: 30)
+                UIColor(red: 0.14, green: 0.70, blue: 1.0, alpha: 0.25).setFill()
+                UIBezierPath(ovalIn: haloRect).fill()
+
+                let puckRect = CGRect(x: up.x - 9, y: up.y - 9, width: 18, height: 18)
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: puckRect).fill()
+
+                let arrow = UIBezierPath()
+                arrow.move(to: CGPoint(x: up.x, y: up.y - 6.0))
+                arrow.addLine(to: CGPoint(x: up.x + 4.8, y: up.y + 4.4))
+                arrow.addLine(to: CGPoint(x: up.x, y: up.y + 1.8))
+                arrow.addLine(to: CGPoint(x: up.x - 4.8, y: up.y + 4.4))
+                arrow.close()
+                UIColor.systemBlue.setFill()
+                arrow.fill()
+            }
         }
 
         // Quantize RGB to crisp 8-level bands inside a guaranteed 32-bit RGBA PNG (`colorType = 6`, ~4.5-6.5KB!)

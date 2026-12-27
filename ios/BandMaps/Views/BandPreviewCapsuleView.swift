@@ -6,6 +6,7 @@ import UIKit
 struct BandPreviewCapsuleView: View {
     let payload: BandNavigationPayload
     var liveMapImage: UIImage? = nil
+    var drawOverlayPuck: Bool = false
     var scale: CGFloat = 0.62
 
     private let baseWidth: CGFloat = 212
@@ -71,19 +72,21 @@ struct BandPreviewCapsuleView: View {
                             .frame(width: baseWidth, height: baseHeight)
                             .offset(x: CGFloat(payload.ox ?? 0), y: CGFloat(payload.oy ?? 0))
 
-                        // Live GPS puck synced 1:1 with Mi Band 10 overlay
-                        ZStack {
-                            Circle()
-                                .fill(Color.cyan.opacity(0.28))
-                                .frame(width: 30, height: 30)
-                            Circle()
-                                .fill(Color.white)
-                                .frame(width: 18, height: 18)
-                            Image(systemName: "location.north.fill")
-                                .font(.system(size: 11, weight: .black))
-                                .foregroundStyle(Color.blue)
+                        // Live GPS puck overlay when watch runs v13+ (otherwise already baked cleanly into PNG)
+                        if drawOverlayPuck {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.cyan.opacity(0.28))
+                                    .frame(width: 30, height: 30)
+                                Circle()
+                                    .fill(Color.white)
+                                    .frame(width: 18, height: 18)
+                                Image(systemName: "location.north.fill")
+                                    .font(.system(size: 11, weight: .black))
+                                    .foregroundStyle(Color.blue)
+                            }
+                            .position(x: CGFloat(payload.px ?? 106), y: CGFloat(payload.py ?? 338))
                         }
-                        .position(x: CGFloat(payload.px ?? 106), y: CGFloat(payload.py ?? 338))
                     }
                     .frame(width: baseWidth, height: baseHeight)
                     .clipped()

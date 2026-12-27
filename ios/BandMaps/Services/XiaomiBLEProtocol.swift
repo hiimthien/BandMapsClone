@@ -34,14 +34,14 @@ enum XiaomiFrame {
         let payload: Data
     }
 
-    /// START_SESSION_REQUEST aligned with official iOS MIWBLETransmissionV2:
-    /// opcode 1, version 01.00.00, max frame 0xFC00, TX window 4 (BLE safe), timeout 6000ms (0x1770)
+    /// START_SESSION_REQUEST aligned byte-for-byte with AstroBox / OronBox / OpenMemeBand:
+    /// opcode 1, version 01.00.00, max frame 0xFC00 (64512), TX window 32 (0x0020), timeout 10000ms (0x2710)
     static let startSessionPayload = Data([
         0x01,
         0x01, 0x03, 0x00, 0x01, 0x00, 0x00,
         0x02, 0x02, 0x00, 0x00, 0xFC,
-        0x03, 0x02, 0x00, 0x04, 0x00,
-        0x04, 0x02, 0x00, 0x70, 0x17
+        0x03, 0x02, 0x00, 0x20, 0x00,
+        0x04, 0x02, 0x00, 0x10, 0x27
     ])
 
     static func crc16arc(_ data: Data) -> UInt16 {
@@ -369,10 +369,11 @@ final class XiaomiBLEProtocol {
 
         sessionKeys = keys
 
-        // Build CompanionDevice{device_type(1): 1 (iOS), device_name(3), app_capability(4): 0xFFFFFFFF}
+        // Crucial: Match AstroBox (`DeviceType::Android` = 0, "写死安卓以解锁全部功能") & OpenMemeBand!
+        // Sending device_type = 1 (iOS) puts Mi Band 10 into restricted iOS companion mode which blocks 3rd-party RPK install!
         var companion = ProtobufWriter()
-        companion.writeVarint(fieldNumber: 1, value: 1)
-        companion.writeString(fieldNumber: 3, string: deviceName)
+        companion.writeVarint(fieldNumber: 1, value: 0) // 0 = ANDROID (unlocks full ThirdpartyApp / RPK capabilities)
+        companion.writeString(fieldNumber: 3, string: deviceName.isEmpty ? "BandMaps" : deviceName)
         companion.writeVarint(fieldNumber: 4, value: 0xFFFF_FFFF)
 
         let ccmNonce = keys.encryptionNonce + Data(count: 8)
@@ -397,6 +398,19 @@ final class XiaomiBLEProtocol {
 
     func markAuthenticated() {
         isAuthenticated = true
+    }
+
+    /// Parses `1/27` (`account(3).deviceConfirm(33){ok(1), cap1(2), cap2(3), cap3(4)}`) for capability diagnostics
+    static func parseAuthConfirmSummary(from commandBody: Data) -> String {
+        let root = ProtobufReader.parse(commandBody)
+        guard let accBytes = root.first(where: { $0.fieldNumber == 3 })?.bytesValue else { return "no-account" }
+        let acc = ProtobufReader.parse(accBytes)
+        guard let confBytes = acc.first(where: { $0.fieldNumber == 33 })?.bytesValue else { return "no-confirm" }
+        let fields = ProtobufReader.parse(confBytes)
+        let ok = fields.first(where: { $0.fieldNumber == 1 })?.varintValue ?? 0
+        let c1 = fields.first(where: { $0.fieldNumber == 2 })?.varintValue ?? 0
+        let c2 = fields.first(where: { $0.fieldNumber == 3 })?.varintValue ?? 0
+        return String(format: "ok=%llu cap1=0x%llX cap2=0x%llX", ok, c1, c2)
     }
 
     // MARK: - ThirdpartyApp (Vela QuickApp .rpk) Commands (WearPacket.Type = 20, payload field = 22)

@@ -87,8 +87,11 @@ final class MiBandManager: NSObject, ObservableObject {
 
     private let bleProtocol = XiaomiBLEProtocol()
     private var rxBuffer: [UInt8] = []
-    private var controlWriteQueue: [(Data, CBCharacteristic)] = []
-    private var dataWriteQueue: [(Data, CBCharacteristic)] = []
+    /// Frame-level TX queues: each L1 frame is sliced and written atomically via `activeTxChunks`
+    /// so an 8-byte ACK can NEVER splice into the middle of a multi-chunk 4104B RPK data frame!
+    private var controlFrameQueue: [Data] = []
+    private var dataFrameQueue: [Data] = []
+    private var activeTxChunks: [(Data, CBCharacteristic)] = []
     /// Payloads queued BEFORE L1 seq assignment so dropping/reordering never creates an L1 seq gap!
     private var pendingPayloads: [QueuedPayload] = []
     private var inFlightFrames: [PendingL1Frame] = []
@@ -212,8 +215,9 @@ final class MiBandManager: NSObject, ObservableObject {
         rpkVerifyFallbackTask?.cancel()
         rpkVerifyFallbackTask = nil
         rxBuffer.removeAll()
-        controlWriteQueue.removeAll()
-        dataWriteQueue.removeAll()
+        controlFrameQueue.removeAll()
+        dataFrameQueue.removeAll()
+        activeTxChunks.removeAll()
         pendingPayloads.removeAll()
         inFlightFrames.removeAll()
         sessionOpened = false
@@ -587,27 +591,29 @@ final class MiBandManager: NSObject, ObservableObject {
     }
 
     private func enqueueControlFrame(_ frame: Data) {
-        enqueueChunks(frame, highPriority: true)
+        controlFrameQueue.append(frame)
+        pumpWriteQueue()
     }
 
-    private func enqueueChunks(_ frame: Data, highPriority: Bool) {
-        guard let peripheral = connectedPeripheral, let tx = writeCharacteristic else { return }
+    private func enqueueDataFrame(_ frame: Data) {
+        dataFrameQueue.append(frame)
+        pumpWriteQueue()
+    }
+
+    private func sliceFrameIntoChunks(_ frame: Data, peripheral: CBPeripheral, tx: CBCharacteristic) -> [(Data, CBCharacteristic)] {
         let writeType: CBCharacteristicWriteType = tx.properties.contains(.writeWithoutResponse)
             ? .withoutResponse
             : .withResponse
-        let chunkSize = max(20, min(182, peripheral.maximumWriteValueLength(for: writeType)))
+        let chunkSize = max(20, min(244, peripheral.maximumWriteValueLength(for: writeType)))
+        var chunks: [(Data, CBCharacteristic)] = []
+        chunks.reserveCapacity((frame.count + chunkSize - 1) / chunkSize)
         var offset = 0
         while offset < frame.count {
             let end = min(offset + chunkSize, frame.count)
-            let piece = (frame.subdata(in: offset..<end), tx)
-            if highPriority {
-                controlWriteQueue.append(piece)
-            } else {
-                dataWriteQueue.append(piece)
-            }
+            chunks.append((frame.subdata(in: offset..<end), tx))
             offset = end
         }
-        pumpWriteQueue()
+        return chunks
     }
 
     private func flushPendingDataFrames() {
@@ -625,7 +631,7 @@ final class MiBandManager: NSObject, ObservableObject {
                 next = PendingL1Frame(seq: enc.seq, frame: enc.frame, isRpkBulkPart: true, sentAt: Date())
             }
             inFlightFrames.append(next)
-            enqueueChunks(next.frame, highPriority: false)
+            enqueueDataFrame(next.frame)
         }
         scheduleAckWatchdogIfNeeded()
     }
@@ -679,7 +685,7 @@ final class MiBandManager: NSObject, ObservableObject {
             if inFlightFrames[idx].retries < 5 {
                 inFlightFrames[idx].retries += 1
                 inFlightFrames[idx].sentAt = Date()
-                enqueueChunks(inFlightFrames[idx].frame, highPriority: false)
+                enqueueDataFrame(inFlightFrames[idx].frame)
             } else if inFlightFrames[idx].isRpkBulkPart {
                 log(.error, "Gói RPK seq=\(inFlightFrames[idx].seq) bị NACK quá 5 lần — hủy cài để tránh file lỗi.")
                 pendingPayloads.removeAll()
@@ -706,7 +712,7 @@ final class MiBandManager: NSObject, ObservableObject {
             if self.inFlightFrames[0].retries < maxRetries {
                 self.inFlightFrames[0].retries += 1
                 self.inFlightFrames[0].sentAt = Date()
-                self.enqueueChunks(self.inFlightFrames[0].frame, highPriority: false)
+                self.enqueueDataFrame(self.inFlightFrames[0].frame)
                 self.scheduleAckWatchdogIfNeeded()
             } else if isBulk {
                 // NEVER silently drop a bulk RPK part (would corrupt the zip!)
@@ -723,17 +729,27 @@ final class MiBandManager: NSObject, ObservableObject {
     }
 
     private func pumpWriteQueue() {
-        guard let peripheral = connectedPeripheral else { return }
-        while !controlWriteQueue.isEmpty || !dataWriteQueue.isEmpty {
-            let isCtrl = !controlWriteQueue.isEmpty
-            let (chunk, tx) = isCtrl ? controlWriteQueue[0] : dataWriteQueue[0]
-            if tx.properties.contains(.writeWithoutResponse) {
+        guard let peripheral = connectedPeripheral, let tx = writeCharacteristic else { return }
+        while true {
+            if activeTxChunks.isEmpty {
+                if !controlFrameQueue.isEmpty {
+                    let frame = controlFrameQueue.removeFirst()
+                    activeTxChunks = sliceFrameIntoChunks(frame, peripheral: peripheral, tx: tx)
+                } else if !dataFrameQueue.isEmpty {
+                    let frame = dataFrameQueue.removeFirst()
+                    activeTxChunks = sliceFrameIntoChunks(frame, peripheral: peripheral, tx: tx)
+                } else {
+                    return
+                }
+            }
+            let (chunk, char) = activeTxChunks[0]
+            if char.properties.contains(.writeWithoutResponse) {
                 guard peripheral.canSendWriteWithoutResponse else { return }
-                if isCtrl { controlWriteQueue.removeFirst() } else { dataWriteQueue.removeFirst() }
-                peripheral.writeValue(chunk, for: tx, type: .withoutResponse)
+                activeTxChunks.removeFirst()
+                peripheral.writeValue(chunk, for: char, type: .withoutResponse)
             } else {
-                if isCtrl { controlWriteQueue.removeFirst() } else { dataWriteQueue.removeFirst() }
-                peripheral.writeValue(chunk, for: tx, type: .withResponse)
+                activeTxChunks.removeFirst()
+                peripheral.writeValue(chunk, for: char, type: .withResponse)
             }
         }
     }
@@ -802,7 +818,7 @@ final class MiBandManager: NSObject, ObservableObject {
                 let result = bleProtocol.handleWatchVerify(
                     commandBody: body,
                     authKey: keyData,
-                    deviceName: UIDevice.current.name
+                    deviceName: "BandMaps"
                 )
                 switch result {
                 case .success(let confirmCmd):
@@ -830,7 +846,8 @@ final class MiBandManager: NSObject, ObservableObject {
             if status == 0 {
                 bleProtocol.markAuthenticated()
                 connectionState = .connected
-                log(.info, "Xác thực Mi Band 10 THÀNH CÔNG! Đang dò mini-app \(config.velaPackageName)...")
+                let capSummary = XiaomiBLEProtocol.parseAuthConfirmSummary(from: body)
+                log(.info, "Xác thực Mi Band 10 THÀNH CÔNG (\(capSummary))! Đang dò mini-app \(config.velaPackageName)...")
                 sendCommand(bleProtocol.buildGetInstalledAppsCommand(), encrypted: true)
             } else {
                 log(.error, "Xác thực Auth 2/2 bị từ chối (status=\(status)).")
@@ -942,7 +959,9 @@ final class MiBandManager: NSObject, ObservableObject {
             rpkAckedParts = 0
             rpkInstallProgress = 0.08
             rpkInstallStatusText = "Đang cài BandMaps lên Mi Band 10... 8%"
-            log(.tx, "→ 22/0 OK (ackSlice=\(ack.chunkSize ?? 0), prepSlice=\(rpkPrepareSliceLength ?? 0), dùng=\(sliceLength)B, L2<=\(sliceLength)B, resume=\(ack.resumePosition), \(parts.count) gói)...")
+            let p0Hex = parts.first.map { $0.prefix(26).map { String(format: "%02x", $0) }.joined() } ?? ""
+            let pLastHex = parts.last.map { $0.suffix(8).map { String(format: "%02x", $0) }.joined() } ?? ""
+            log(.tx, "→ 22/0 OK (ackSlice=\(ack.chunkSize ?? 0), dùng=\(sliceLength)B, resume=\(ack.resumePosition), \(parts.count) gói, \(rpkData.count)B, hdr=\(p0Hex), tail=\(pLastHex))...")
             for part in parts {
                 sendBulkDataPart(part)
             }
@@ -954,14 +973,19 @@ final class MiBandManager: NSObject, ObservableObject {
             }
 
         case (20, 2): // INSTALLED result after RPK upload
-            guard let res = XiaomiBLEProtocol.parseRpkInstallResult(from: body) else { return }
+            guard let res = XiaomiBLEProtocol.parseRpkInstallResult(from: body) else {
+                let rawHex = body.map { String(format: "%02x", $0) }.joined(separator: " ")
+                log(.warning, "← 20/2 không parse được (\(body.count)B): \(rawHex)")
+                return
+            }
             if res.code == 0 {
                 log(.rx, "← 20/2: Mi Band 10 cài đặt \(res.packageName) THÀNH CÔNG! Đang khởi chạy...")
                 rpkInstallStatusText = "Cài thành công! Đang tự bật BandMaps trên đồng hồ..."
                 sendCommand(bleProtocol.buildGetInstalledAppsCommand(), encrypted: true, urgent: true)
             } else {
-                let msg = res.code == 2 ? "Đồng hồ từ chối chữ ký .rpk (mã 2)" : "Cài đặt thất bại (mã \(res.code))"
-                log(.error, "← 20/2: \(msg)")
+                let rawHex = body.map { String(format: "%02x", $0) }.joined(separator: " ")
+                let msg = res.code == 2 ? "Đồng hồ từ chối chữ ký .rpk (mã 2)" : "Cài đặt thất bại (mã \(res.code), pkg=\(res.packageName))"
+                log(.error, "← 20/2: \(msg) [raw: \(rawHex)]")
                 finishRpkInstallState(statusMessage: msg, success: false)
             }
 

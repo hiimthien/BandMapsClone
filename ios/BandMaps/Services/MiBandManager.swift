@@ -71,7 +71,7 @@ final class MiBandManager: NSObject, ObservableObject {
         var retries: Int = 0
     }
 
-    private let bundledRpkVersionCode = 14
+    private let bundledRpkVersionCode = 15
     private var isInstallingRpk = false
     private var rpkInstallTriedThisSession = false
     private var rpkPendingData: Data?
@@ -611,7 +611,8 @@ final class MiBandManager: NSObject, ObservableObject {
     }
 
     private func flushPendingDataFrames() {
-        let windowLimit = isInstallingRpk ? 2 : maxInFlightFrames
+        // Strict stop-and-wait (window = 1) during RPK bulk install guarantees 100% bit-perfect ordered delivery over BLE!
+        let windowLimit = isInstallingRpk ? 1 : maxInFlightFrames
         while inFlightFrames.count < windowLimit && !pendingPayloads.isEmpty {
             let queued = pendingPayloads.removeFirst()
             let next: PendingL1Frame
@@ -629,18 +630,21 @@ final class MiBandManager: NSObject, ObservableObject {
         scheduleAckWatchdogIfNeeded()
     }
 
+    private func seqLessOrEqual(_ a: UInt8, _ b: UInt8) -> Bool {
+        ((Int(b) - Int(a)) & 0xFF) < 128
+    }
+
     private func handleIncomingAck(seq: UInt8) {
+        // Exact Xiaomi L1 cumulative ACK (matching OronBox): ONLY pop frames with item.seq <= seq;
+        // NEVER pop un-acked frames when a duplicate/stale ACK arrives!
         var ackedBulkCount = 0
-        if let idx = inFlightFrames.firstIndex(where: { $0.seq == seq }) {
-            for k in 0...idx where inFlightFrames[k].isRpkBulkPart {
-                ackedBulkCount += 1
-            }
-            inFlightFrames.removeSubrange(0...idx)
-        } else if let first = inFlightFrames.first {
-            // Handle cumulative or out-of-order ACK gracefully
-            if first.isRpkBulkPart { ackedBulkCount = 1 }
+        var advanced = false
+        while let front = inFlightFrames.first, seqLessOrEqual(front.seq, seq) {
+            if front.isRpkBulkPart { ackedBulkCount += 1 }
             inFlightFrames.removeFirst()
+            advanced = true
         }
+        guard advanced else { return }
 
         if isInstallingRpk && ackedBulkCount > 0 && rpkTotalParts > 0 {
             rpkAckedParts = min(rpkTotalParts, rpkAckedParts + ackedBulkCount)
@@ -655,10 +659,10 @@ final class MiBandManager: NSObject, ObservableObject {
             if rpkAckedParts >= rpkTotalParts && !hasMoreBulkPending && !inFlightFrames.contains(where: { $0.isRpkBulkPart }) {
                 rpkInstallStatusText = "Đã gửi xong \(rpkTotalParts)/\(rpkTotalParts) gói — đồng hồ đang giải nén..."
                 log(.info, "Đã truyền đủ \(rpkTotalParts) phần bandmaps.rpk! Đang chờ Mi Band 10 hoàn tất cài đặt...")
-                // Wait for 20/2 install result, with automatic 5.5s fallback list refresh (spec §5)
+                // Wait for 20/2 install result, with automatic 6.5s fallback list refresh (spec §5)
                 rpkVerifyFallbackTask?.cancel()
                 rpkVerifyFallbackTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 5_500_000_000)
+                    try? await Task.sleep(nanoseconds: 6_500_000_000)
                     guard let self, !Task.isCancelled, self.isInstallingRpk else { return }
                     self.log(.info, "Kiểm tra danh sách ứng dụng (20/0) sau khi cài...")
                     self.sendCommand(self.bleProtocol.buildGetInstalledAppsCommand(), encrypted: true, urgent: true)
@@ -669,16 +673,22 @@ final class MiBandManager: NSObject, ObservableObject {
     }
 
     private func handleIncomingNack(seq: UInt8) {
-        if let idx = inFlightFrames.firstIndex(where: { $0.seq == seq }) {
-            if inFlightFrames[idx].retries < 2 {
+        // Proper Xiaomi L1 Go-Back-N NACK: ACK everything before `seq`, then retransmit `seq` and all later in-flight frames
+        handleIncomingAck(seq: seq &- 1)
+        for idx in inFlightFrames.indices where seqLessOrEqual(seq, inFlightFrames[idx].seq) {
+            if inFlightFrames[idx].retries < 5 {
                 inFlightFrames[idx].retries += 1
                 inFlightFrames[idx].sentAt = Date()
                 enqueueChunks(inFlightFrames[idx].frame, highPriority: false)
-            } else {
-                inFlightFrames.remove(at: idx)
-                flushPendingDataFrames()
+            } else if inFlightFrames[idx].isRpkBulkPart {
+                log(.error, "Gói RPK seq=\(inFlightFrames[idx].seq) bị NACK quá 5 lần — hủy cài để tránh file lỗi.")
+                pendingPayloads.removeAll()
+                inFlightFrames.removeAll()
+                finishRpkInstallState(statusMessage: "Mất gói Bluetooth khi cài — bấm thử lại gần iPhone hơn.", success: false)
+                return
             }
         }
+        scheduleAckWatchdogIfNeeded()
     }
 
     private func scheduleAckWatchdogIfNeeded() {
@@ -691,14 +701,21 @@ final class MiBandManager: NSObject, ObservableObject {
             let waitNs: UInt64 = (self?.isInstallingRpk == true) ? 6_000_000_000 : 2_200_000_000
             try? await Task.sleep(nanoseconds: waitNs)
             guard let self, !Task.isCancelled, !self.inFlightFrames.isEmpty else { return }
-            let maxRetries = self.inFlightFrames[0].isRpkBulkPart ? 3 : 1
+            let isBulk = self.inFlightFrames[0].isRpkBulkPart
+            let maxRetries = isBulk ? 4 : 1
             if self.inFlightFrames[0].retries < maxRetries {
                 self.inFlightFrames[0].retries += 1
                 self.inFlightFrames[0].sentAt = Date()
                 self.enqueueChunks(self.inFlightFrames[0].frame, highPriority: false)
                 self.scheduleAckWatchdogIfNeeded()
+            } else if isBulk {
+                // NEVER silently drop a bulk RPK part (would corrupt the zip!)
+                self.log(.error, "Hết thời gian chờ ACK gói RPK seq=\(self.inFlightFrames[0].seq) — hủy cài đặt.")
+                self.pendingPayloads.removeAll()
+                self.inFlightFrames.removeAll()
+                self.finishRpkInstallState(statusMessage: "Hết thời gian chờ đồng hồ phản hồi — hãy bấm thử lại.", success: false)
             } else {
-                // Advance window so queue never stalls if an ACK was lost
+                // Advance window for non-critical live telemetry
                 self.inFlightFrames.removeFirst()
                 self.flushPendingDataFrames()
             }

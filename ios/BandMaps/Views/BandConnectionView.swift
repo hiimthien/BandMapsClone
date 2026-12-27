@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct BandConnectionView: View {
@@ -341,6 +342,11 @@ struct BandConnectionView: View {
                     HStack {
                         Text("Nhật ký BLE & Gói tin")
                         Spacer()
+                        Button("Copy") {
+                            let text = bandManager.logs.prefix(40).map { "[\($0.level.rawValue)] \($0.message)" }.joined(separator: "\n")
+                            UIPasteboard.general.string = text
+                        }
+                        .font(.caption)
                         Button("Xóa") { bandManager.clearLogs() }
                             .font(.caption)
                     }

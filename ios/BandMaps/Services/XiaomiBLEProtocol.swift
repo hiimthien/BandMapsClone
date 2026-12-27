@@ -369,10 +369,10 @@ final class XiaomiBLEProtocol {
 
         sessionKeys = keys
 
-        // Crucial: Match AstroBox (`DeviceType::Android` = 0, "写死安卓以解锁全部功能") & OpenMemeBand!
-        // Sending device_type = 1 (iOS) puts Mi Band 10 into restricted iOS companion mode which blocks 3rd-party RPK install!
+        // Crucial: On iOS BLE, Mi Band 10 MUST receive device_type = 1 (iOS) — matching OronBox (`TargetPlatform.iOS ? IOS : ANDROID`)!
+        // Sending device_type = 0 (Android) over iOS BLE makes Band 10 immediately disconnect BLE after 1/27 to wait for Android SPP!
         var companion = ProtobufWriter()
-        companion.writeVarint(fieldNumber: 1, value: 0) // 0 = ANDROID (unlocks full ThirdpartyApp / RPK capabilities)
+        companion.writeVarint(fieldNumber: 1, value: 1) // 1 = iOS (keeps BLE V2/V3 session alive on iPhone)
         companion.writeString(fieldNumber: 3, string: deviceName.isEmpty ? "BandMaps" : deviceName)
         companion.writeVarint(fieldNumber: 4, value: 0xFFFF_FFFF)
 

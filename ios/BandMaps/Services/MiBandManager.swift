@@ -74,8 +74,8 @@ final class MiBandManager: NSObject, ObservableObject {
     private let bundledRpkVersionCode = 15
     private var isInstallingRpk = false
     private var rpkInstallTriedThisSession = false
-    private var rpkFallbackAttempted = false
-    private var rpkUseOpenMemeBandSlice = false
+    /// 0 = OronBox (pkg, v15, slice-6), 1 = OpenMemeBand (pkg, v114514, slice-4), 2 = AstroBox (empty pkg, v1, slice-6)
+    private var rpkAttemptMode = 0
     private var rpkPendingData: Data?
     private var rpkPrepareSliceLength: Int?
     private var rpkTotalParts = 0
@@ -230,8 +230,7 @@ final class MiBandManager: NSObject, ObservableObject {
         watchSupportsLiveOverlay = false
         isInstallingRpk = false
         rpkInstallTriedThisSession = false
-        rpkFallbackAttempted = false
-        rpkUseOpenMemeBandSlice = false
+        rpkAttemptMode = 0
         rpkPendingData = nil
         rpkPrepareSliceLength = nil
         rpkTotalParts = 0
@@ -555,8 +554,7 @@ final class MiBandManager: NSObject, ObservableObject {
 
         isInstallingRpk = true
         rpkInstallTriedThisSession = true
-        rpkFallbackAttempted = false
-        rpkUseOpenMemeBandSlice = false
+        rpkAttemptMode = 0
         rpkPendingData = data
         rpkPrepareSliceLength = nil
         rpkTotalParts = 0
@@ -958,9 +956,9 @@ final class MiBandManager: NSObject, ObservableObject {
                 finishRpkInstallState(statusMessage: "Lỗi truyền tệp: \(reason)", success: false)
                 return
             }
-            // Pass 1: AstroBox/OronBox (slice-6 = 4090B); Pass 2 fallback: OpenMemeBand Band 10 (slice-4 = 4092B)
+            // Mode 0: OronBox (slice-6 = 4090B); Mode 1: OpenMemeBand (slice-4 = 4092B); Mode 2: AstroBox (empty pkg, v1, slice-6)
             let sliceLength = ack.chunkSize ?? rpkPrepareSliceLength ?? 244
-            let overhead = rpkUseOpenMemeBandSlice ? 4 : 6
+            let overhead = (rpkAttemptMode == 1) ? 4 : 6
             let parts = XiaomiBLEProtocol.buildDataUploadParts(
                 uploadType: 64,
                 data: rpkData,
@@ -971,12 +969,12 @@ final class MiBandManager: NSObject, ObservableObject {
             rpkTotalParts = parts.count
             rpkAckedParts = 0
             rpkInstallProgress = 0.08
-            rpkInstallStatusText = rpkUseOpenMemeBandSlice
-                ? "Đang thử lại chế độ 2 cài BandMaps... 8%"
-                : "Đang cài BandMaps lên Mi Band 10... 8%"
+            rpkInstallStatusText = rpkAttemptMode == 0
+                ? "Đang cài BandMaps lên Mi Band 10... 8%"
+                : "Đang thử chế độ \(rpkAttemptMode + 1) cài BandMaps... 8%"
             let p0Hex = parts.first.map { $0.prefix(26).map { String(format: "%02x", $0) }.joined() } ?? ""
             let pLastHex = parts.last.map { $0.suffix(8).map { String(format: "%02x", $0) }.joined() } ?? ""
-            log(.tx, "→ 22/0 OK (ackSlice=\(ack.chunkSize ?? 0), dùng=\(sliceLength)B, ovh=\(overhead), resume=\(ack.resumePosition), \(parts.count) gói, \(rpkData.count)B, hdr=\(p0Hex), tail=\(pLastHex))...")
+            log(.tx, "→ 22/0 OK [mode=\(rpkAttemptMode)] (ackSlice=\(ack.chunkSize ?? 0), dùng=\(sliceLength)B, ovh=\(overhead), resume=\(ack.resumePosition), \(parts.count) gói, \(rpkData.count)B, hdr=\(p0Hex), tail=\(pLastHex))...")
             for part in parts {
                 sendBulkDataPart(part)
             }
@@ -1001,21 +999,31 @@ final class MiBandManager: NSObject, ObservableObject {
                 let rawHex = body.map { String(format: "%02x", $0) }.joined(separator: " ")
                 let msg = res.code == 2 ? "Đồng hồ từ chối chữ ký .rpk (mã 2)" : "Cài đặt thất bại (mã \(res.code), pkg=\(res.packageName))"
                 log(.error, "← 20/2: \(msg) [raw: \(rawHex)]")
-                if res.code == 1 && !rpkFallbackAttempted, let rpkData = rpkPendingData {
-                    rpkFallbackAttempted = true
-                    rpkUseOpenMemeBandSlice = true
+                if res.code == 1 && rpkAttemptMode < 2, let rpkData = rpkPendingData {
+                    rpkAttemptMode += 1
                     rpkTotalParts = 0
                     rpkAckedParts = 0
                     rpkInstallProgress = 0.03
-                    rpkInstallStatusText = "Đang tự thử lại chế độ cài chuẩn Band 10 (slice-4)..."
-                    log(.warning, "→ Tự động thử lại chế độ 2 (slice-4 / 4092B + versionCode=114514)...")
                     pendingPayloads.removeAll()
-                    let retryPrep = bleProtocol.buildPrepareRpkInstallCommand(
-                        packageName: config.velaPackageName,
-                        versionCode: 114514,
-                        size: rpkData.count
-                    )
-                    sendCommand(retryPrep, encrypted: true, urgent: true)
+                    if rpkAttemptMode == 1 {
+                        rpkInstallStatusText = "Đang tự thử chế độ 2 (OpenMemeBand slice-4)..."
+                        log(.warning, "→ Tự động thử chế độ 2 (slice-4 / 4092B + versionCode=114514)...")
+                        let retryPrep = bleProtocol.buildPrepareRpkInstallCommand(
+                            packageName: config.velaPackageName,
+                            versionCode: 114514,
+                            size: rpkData.count
+                        )
+                        sendCommand(retryPrep, encrypted: true, urgent: true)
+                    } else {
+                        rpkInstallStatusText = "Đang tự thử chế độ 3 (chuẩn AstroBox 20/1)..."
+                        log(.warning, "→ Tự động thử chế độ 3 (AstroBox: pkg=\"\", versionCode=1, slice-6)...")
+                        let retryPrep = bleProtocol.buildPrepareRpkInstallCommand(
+                            packageName: "",
+                            versionCode: 1,
+                            size: rpkData.count
+                        )
+                        sendCommand(retryPrep, encrypted: true, urgent: true)
+                    }
                     return
                 }
                 finishRpkInstallState(statusMessage: msg, success: false)

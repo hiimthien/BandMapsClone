@@ -40,6 +40,9 @@ final class MiBandManager: NSObject, ObservableObject {
     /// Auto-enabled when Mi Band 10 reports Vela QuickApp v13+ (`{"req":"sync","v":13}`);
     /// stays false for existing <= v1.0.12 so Sideloadly-only updates work with zero AstroBox reinstall!
     @Published var watchSupportsLiveOverlay: Bool = false
+    /// Non-nil while iPhone is directly installing bundled `bandmaps.rpk` onto Mi Band 10 over BLE (zero AstroBox!)
+    @Published var rpkInstallProgress: Double?
+    @Published var rpkInstallStatusText: String?
     @Published var packetsSentCount: Int = 0
     @Published var lastSyncTimestamp: Date?
     @Published var logs: [BLELogEntry] = []
@@ -58,9 +61,19 @@ final class MiBandManager: NSObject, ObservableObject {
     private struct PendingL1Frame {
         let seq: UInt8
         let frame: Data
+        let isRpkBulkPart: Bool
         var sentAt: Date?
         var retries: Int = 0
     }
+
+    private let bundledRpkVersionCode = 14
+    private var isInstallingRpk = false
+    private var rpkInstallTriedThisSession = false
+    private var rpkPendingData: Data?
+    private var rpkPrepareSliceLength: Int?
+    private var rpkTotalParts = 0
+    private var rpkAckedParts = 0
+    private var rpkVerifyFallbackTask: Task<Void, Never>?
 
     private var centralManager: CBCentralManager!
     private var connectedPeripheral: CBPeripheral?
@@ -190,6 +203,8 @@ final class MiBandManager: NSObject, ObservableObject {
     private func resetTransportState() {
         ackWatchdogTask?.cancel()
         ackWatchdogTask = nil
+        rpkVerifyFallbackTask?.cancel()
+        rpkVerifyFallbackTask = nil
         rxBuffer.removeAll()
         controlWriteQueue.removeAll()
         dataWriteQueue.removeAll()
@@ -198,6 +213,14 @@ final class MiBandManager: NSObject, ObservableObject {
         sessionOpened = false
         isVelaAppReady = false
         watchSupportsLiveOverlay = false
+        isInstallingRpk = false
+        rpkInstallTriedThisSession = false
+        rpkPendingData = nil
+        rpkPrepareSliceLength = nil
+        rpkTotalParts = 0
+        rpkAckedParts = 0
+        rpkInstallProgress = nil
+        rpkInstallStatusText = nil
         bleProtocol.resetSession()
     }
 
@@ -401,6 +424,7 @@ final class MiBandManager: NSObject, ObservableObject {
         liveMapSnapshotImage = UIImage(data: pngData)
 
         guard bleProtocol.isAuthenticated,
+              !isInstallingRpk,
               let fp = bleProtocol.targetAppFingerprint else {
             return
         }
@@ -464,6 +488,7 @@ final class MiBandManager: NSObject, ObservableObject {
 
     private func sendPayloadToVelaAppIfReady(_ payload: BandNavigationPayload, urgent: Bool = false) {
         guard bleProtocol.isAuthenticated,
+              !isInstallingRpk,
               let fp = bleProtocol.targetAppFingerprint else {
             return
         }
@@ -485,13 +510,77 @@ final class MiBandManager: NSObject, ObservableObject {
 
     private func sendCommand(_ protobuf: Data, encrypted: Bool, urgent: Bool = false) {
         let encoded = bleProtocol.encodeCommandFrameWithSeq(protobuf, encrypted: encrypted)
-        let item = PendingL1Frame(seq: encoded.seq, frame: encoded.frame)
+        let item = PendingL1Frame(seq: encoded.seq, frame: encoded.frame, isRpkBulkPart: false)
         if urgent && !pendingDataFrames.isEmpty {
             pendingDataFrames.insert(item, at: 0)
         } else {
             pendingDataFrames.append(item)
         }
         flushPendingDataFrames()
+    }
+
+    private func sendBulkDataPart(_ partBytes: Data) {
+        let encoded = bleProtocol.encodeBulkDataFrameWithSeq(partBytes)
+        let item = PendingL1Frame(seq: encoded.seq, frame: encoded.frame, isRpkBulkPart: true)
+        pendingDataFrames.append(item)
+        flushPendingDataFrames()
+    }
+
+    /// Installs the bundled `bandmaps.rpk` (v1.0.13) directly from iPhone onto Mi Band 10 over BLE — ZERO AstroBox needed!
+    func startBundledRpkInstall(autoTriggered: Bool = false) {
+        guard bleProtocol.isAuthenticated else {
+            log(.warning, "Hãy kết nối BLE Mi Band 10 trước khi cài BandMaps lên đồng hồ.")
+            return
+        }
+        guard !isInstallingRpk else { return }
+        guard let url = Bundle.main.url(forResource: "bandmaps", withExtension: "rpk"),
+              let data = try? Data(contentsOf: url), !data.isEmpty else {
+            log(.error, "Không tìm thấy tệp bandmaps.rpk nhúng trong ứng dụng.")
+            return
+        }
+
+        isInstallingRpk = true
+        rpkInstallTriedThisSession = true
+        rpkPendingData = data
+        rpkPrepareSliceLength = nil
+        rpkTotalParts = 0
+        rpkAckedParts = 0
+        rpkInstallProgress = 0.02
+        rpkInstallStatusText = autoTriggered
+            ? "Đồng hồ chưa có BandMaps — đang tự cài qua Bluetooth..."
+            : "Đang chuẩn bị cài BandMaps lên Mi Band 10..."
+        log(.tx, "→ Tự động cài \(config.velaPackageName) (\(data.count / 1024) KB) thẳng sang Mi Band 10 qua BLE (không cần AstroBox)...")
+
+        // Clear any pending map chunks so bulk RPK transfer gets 100% BLE bandwidth
+        pendingDataFrames.removeAll()
+        let prepCmd = bleProtocol.buildPrepareRpkInstallCommand(
+            packageName: config.velaPackageName,
+            versionCode: bundledRpkVersionCode,
+            size: data.count
+        )
+        sendCommand(prepCmd, encrypted: true, urgent: true)
+    }
+
+    private func finishRpkInstallState(statusMessage: String?, success: Bool) {
+        rpkVerifyFallbackTask?.cancel()
+        rpkVerifyFallbackTask = nil
+        isInstallingRpk = false
+        rpkPendingData = nil
+        rpkTotalParts = 0
+        rpkAckedParts = 0
+        if success {
+            rpkInstallProgress = 1.0
+            rpkInstallStatusText = statusMessage ?? "Đã cài xong BandMaps lên Mi Band 10!"
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard let self, !self.isInstallingRpk else { return }
+                self.rpkInstallProgress = nil
+                self.rpkInstallStatusText = nil
+            }
+        } else {
+            rpkInstallProgress = nil
+            rpkInstallStatusText = statusMessage
+        }
     }
 
     private func enqueueControlFrame(_ frame: Data) {
@@ -529,11 +618,36 @@ final class MiBandManager: NSObject, ObservableObject {
     }
 
     private func handleIncomingAck(seq: UInt8) {
+        var ackedBulkCount = 0
         if let idx = inFlightFrames.firstIndex(where: { $0.seq == seq }) {
+            for k in 0...idx where inFlightFrames[k].isRpkBulkPart {
+                ackedBulkCount += 1
+            }
             inFlightFrames.removeSubrange(0...idx)
-        } else if !inFlightFrames.isEmpty {
+        } else if let first = inFlightFrames.first {
             // Handle cumulative or out-of-order ACK gracefully
+            if first.isRpkBulkPart { ackedBulkCount = 1 }
             inFlightFrames.removeFirst()
+        }
+
+        if isInstallingRpk && ackedBulkCount > 0 && rpkTotalParts > 0 {
+            rpkAckedParts = min(rpkTotalParts, rpkAckedParts + ackedBulkCount)
+            let ratio = Double(rpkAckedParts) / Double(rpkTotalParts)
+            rpkInstallProgress = min(0.95, 0.08 + ratio * 0.87)
+            rpkInstallStatusText = "Đang cài BandMaps lên Mi Band 10... \(Int((rpkInstallProgress ?? 0) * 100))%"
+
+            if rpkAckedParts >= rpkTotalParts && !pendingDataFrames.contains(where: { $0.isRpkBulkPart }) && !inFlightFrames.contains(where: { $0.isRpkBulkPart }) {
+                rpkInstallStatusText = "Đã gửi xong \(rpkTotalParts)/\(rpkTotalParts) gói — đồng hồ đang giải nén..."
+                log(.info, "Đã truyền đủ \(rpkTotalParts) phần bandmaps.rpk! Đang chờ Mi Band 10 hoàn tất cài đặt...")
+                // Wait for 20/2 install result, with automatic 4.5s fallback list refresh (spec §5)
+                rpkVerifyFallbackTask?.cancel()
+                rpkVerifyFallbackTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 4_500_000_000)
+                    guard let self, !Task.isCancelled, self.isInstallingRpk else { return }
+                    self.log(.info, "Kiểm tra danh sách ứng dụng (20/0) sau khi cài...")
+                    self.sendCommand(self.bleProtocol.buildGetInstalledAppsCommand(), encrypted: true, urgent: true)
+                }
+            }
         }
         flushPendingDataFrames()
     }
@@ -691,9 +805,18 @@ final class MiBandManager: NSObject, ObservableObject {
             let apps = XiaomiBLEProtocol.parseInstalledApps(from: body)
             log(.rx, "Tìm thấy \(apps.count) QuickApp trên Mi Band 10.")
             if let match = apps.first(where: { $0.packageName == config.velaPackageName }) {
+                // If we just finished uploading RPK over BLE, celebrate and launch!
+                if isInstallingRpk {
+                    finishRpkInstallState(statusMessage: "Cài đặt BandMaps thành công!", success: true)
+                } else if match.versionCode > 0 && match.versionCode < bundledRpkVersionCode && !rpkInstallTriedThisSession {
+                    log(.info, "Phát hiện BandMaps cũ (v\(match.versionCode)) — tự động nâng cấp lên v\(bundledRpkVersionCode) qua BLE!")
+                    startBundledRpkInstall(autoTriggered: true)
+                    return
+                }
+
                 bleProtocol.targetAppFingerprint = match.fingerprint
                 isVelaAppReady = true
-                log(.info, "Khớp \(match.appName) (\(match.packageName))! Đang mở bản đồ trên Mi Band 10...")
+                log(.info, "Khớp \(match.appName) (\(match.packageName) v\(match.versionCode))! Đang mở bản đồ trên Mi Band 10...")
                 // 1. Announce phone companion app CONNECTED
                 sendCommand(
                     bleProtocol.buildSyncPhoneAppStatusCommand(
@@ -727,8 +850,83 @@ final class MiBandManager: NSObject, ObservableObject {
                     self.onBandReadyForMap?()
                 }
             } else {
-                let names = apps.map { $0.packageName }.joined(separator: ", ")
-                log(.warning, "Chưa thấy \(config.velaPackageName) trên đồng hồ (đang có: \(names.isEmpty ? "trống" : names)).")
+                if isInstallingRpk {
+                    finishRpkInstallState(statusMessage: "Đồng hồ chưa hiển thị BandMaps sau khi gửi.", success: false)
+                    log(.warning, "Sau khi truyền .rpk vẫn chưa thấy \(config.velaPackageName) trong danh sách.")
+                } else if !rpkInstallTriedThisSession {
+                    log(.info, "Chưa thấy \(config.velaPackageName) trên đồng hồ — tự động cài thẳng từ iPhone qua BLE!")
+                    startBundledRpkInstall(autoTriggered: true)
+                } else {
+                    let names = apps.map { $0.packageName }.joined(separator: ", ")
+                    log(.warning, "Chưa thấy \(config.velaPackageName) trên đồng hồ (đang có: \(names.isEmpty ? "trống" : names)).")
+                }
+            }
+
+        case (20, 1): // INSTALL_PREPARE reply
+            guard isInstallingRpk, let rpkData = rpkPendingData else { return }
+            let reply = XiaomiBLEProtocol.parseRpkPrepareReply(from: body)
+            let code = reply?.status ?? -1
+            if code == 0 {
+                rpkPrepareSliceLength = reply?.sliceLength
+                rpkInstallProgress = 0.06
+                rpkInstallStatusText = "Đồng hồ chấp nhận! Đang mở kênh truyền dữ liệu..."
+                log(.rx, "← 20/1 OK (slice=\(reply?.sliceLength ?? 0)). Gửi bắt tay DataUpload (22/0)...")
+                sendCommand(bleProtocol.buildDataUploadRequestCommand(uploadType: XiaomiBLEProtocol.uploadTypeQuickApp, data: rpkData), encrypted: true, urgent: true)
+            } else if code == 2 {
+                log(.info, "← 20/1 báo ứng dụng đã tồn tại trên đồng hồ — đang mở ngay...")
+                finishRpkInstallState(statusMessage: "BandMaps đã có sẵn trên đồng hồ!", success: true)
+                sendCommand(bleProtocol.buildGetInstalledAppsCommand(), encrypted: true, urgent: true)
+            } else {
+                let reason = Self.rpkPrepareErrorLabel(code)
+                log(.error, "← Đồng hồ từ chối cài BandMaps (20/1 status=\(code): \(reason)).")
+                finishRpkInstallState(statusMessage: "Không thể tự cài: \(reason) (mã \(code))", success: false)
+            }
+
+        case (22, 0): // DataUpload Handshake ACK -> stream Channel 2 plaintext parts!
+            guard isInstallingRpk, let rpkData = rpkPendingData else { return }
+            guard let ack = XiaomiBLEProtocol.parseDataUploadAck(from: body) else {
+                log(.error, "← 22/0 không đọc được gói xác nhận.")
+                finishRpkInstallState(statusMessage: "Lỗi phản hồi truyền tệp (22/0)", success: false)
+                return
+            }
+            guard ack.errno == 0 else {
+                let reason = Self.rpkPrepareErrorLabel(ack.errno)
+                log(.error, "← 22/0 từ chối truyền tệp (errno=\(ack.errno): \(reason)).")
+                finishRpkInstallState(statusMessage: "Lỗi truyền tệp: \(reason)", success: false)
+                return
+            }
+            let chunkSize = ack.chunkSize ?? rpkPrepareSliceLength ?? 4096
+            let parts = XiaomiBLEProtocol.buildDataUploadParts(
+                uploadType: 64,
+                data: rpkData,
+                resumePosition: ack.resumePosition,
+                chunkSize: chunkSize
+            )
+            rpkTotalParts = parts.count
+            rpkAckedParts = 0
+            rpkInstallProgress = 0.08
+            rpkInstallStatusText = "Đang cài BandMaps lên Mi Band 10... 8%"
+            log(.tx, "→ Bắt đầu bắn \(parts.count) gói Channel 2 (chunkSize=\(chunkSize)B, resume=\(ack.resumePosition))...")
+            for part in parts {
+                sendBulkDataPart(part)
+            }
+
+        case (22, 1): // Band cancelled bulk upload
+            if isInstallingRpk {
+                log(.error, "← Mi Band 10 đã hủy phiên truyền tệp (22/1).")
+                finishRpkInstallState(statusMessage: "Mi Band 10 đã hủy cài đặt (thử lại khi pin > 20%).", success: false)
+            }
+
+        case (20, 2): // INSTALLED result after RPK upload
+            guard let res = XiaomiBLEProtocol.parseRpkInstallResult(from: body) else { return }
+            if res.code == 0 {
+                log(.rx, "← 20/2: Mi Band 10 cài đặt \(res.packageName) THÀNH CÔNG! Đang khởi chạy...")
+                rpkInstallStatusText = "Cài thành công! Đang tự bật BandMaps trên đồng hồ..."
+                sendCommand(bleProtocol.buildGetInstalledAppsCommand(), encrypted: true, urgent: true)
+            } else {
+                let msg = res.code == 2 ? "Đồng hồ từ chối chữ ký .rpk (mã 2)" : "Cài đặt thất bại (mã \(res.code))"
+                log(.error, "← 20/2: \(msg)")
+                finishRpkInstallState(statusMessage: msg, success: false)
             }
 
         case (20, 6): // Band QuickApp opened interconnect & asks phone app connection status!
@@ -774,6 +972,20 @@ final class MiBandManager: NSObject, ObservableObject {
 
         default:
             log(.rx, "← WearPacket \(type)/\(subtype) (status=\(status), \(body.count)B)")
+        }
+    }
+
+    private static func rpkPrepareErrorLabel(_ code: Int) -> String {
+        switch code {
+        case 1: return "Đồng hồ đang bận"
+        case 2: return "Đã cài sẵn"
+        case 3: return "Hết bộ nhớ trên Mi Band 10"
+        case 4: return "Pin Mi Band 10 quá yếu"
+        case 5: return "Bản trên đồng hồ mới hơn"
+        case 6: return "Firmware chưa hỗ trợ cài .rpk"
+        case 7: return "Quá số lượng ứng dụng tối đa"
+        case 9: return "Đồng hồ đang quá nóng"
+        default: return "Lỗi mã \(code)"
         }
     }
 

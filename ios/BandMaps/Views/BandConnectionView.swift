@@ -64,6 +64,35 @@ struct BandConnectionView: View {
                         .buttonStyle(.bordered)
                     }
 
+                    if let progress = bandManager.rpkInstallProgress {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: progress)
+                                .tint(.cyan)
+                            if let status = bandManager.rpkInstallStatusText {
+                                Text(status)
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.cyan)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    } else if let status = bandManager.rpkInstallStatusText {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    if bandManager.connectionState == .connected {
+                        Button {
+                            bandManager.startBundledRpkInstall(autoTriggered: false)
+                        } label: {
+                            Label("Tự cài / Cập nhật BandMaps lên Mi Band 10 (qua BLE)", systemImage: "arrow.down.circle.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.blue)
+                        .disabled(bandManager.rpkInstallProgress != nil)
+                    }
+
                     Button {
                         bandManager.sendDelayedLockScreenTestAlert(delaySeconds: 5)
                     } label: {

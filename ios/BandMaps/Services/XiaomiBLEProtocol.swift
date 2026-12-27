@@ -221,7 +221,25 @@ final class XiaomiBLEProtocol {
     struct InstalledQuickApp {
         let packageName: String
         let fingerprint: Data
+        let versionCode: Int
         let appName: String
+    }
+
+    struct RpkPrepareReply {
+        let status: Int
+        let sliceLength: Int?
+    }
+
+    struct RpkInstallResult {
+        let code: Int
+        let packageName: String
+    }
+
+    struct DataUploadAck {
+        let md5: Data?
+        let errno: Int
+        let resumePosition: Int
+        let chunkSize: Int?
     }
 
     private(set) var phoneNonce = Data()
@@ -263,6 +281,15 @@ final class XiaomiBLEProtocol {
             body = XiaomiCrypto.ctr(key: keys.encryptionKey, protobuf)
         }
         let payload = Data([0x01, encrypted ? 0x02 : 0x01]) + body
+        let seq = txSeq
+        let frame = XiaomiFrame.encode(kind: XiaomiFrame.kindData, seq: seq, payload: payload)
+        txSeq &+= 1
+        return (seq, frame)
+    }
+
+    /// Encodes a Channel 2 (bulk file upload, plaintext opcode=1) L1 DATA frame for direct `.rpk` BLE installation
+    func encodeBulkDataFrameWithSeq(_ partBytes: Data) -> (seq: UInt8, frame: Data) {
+        let payload = Data([0x02, 0x01]) + partBytes
         let seq = txSeq
         let frame = XiaomiFrame.encode(kind: XiaomiFrame.kindData, seq: seq, payload: payload)
         txSeq &+= 1
@@ -399,11 +426,152 @@ final class XiaomiBLEProtocol {
                   let fp = fields.first(where: { $0.fieldNumber == 2 })?.bytesValue else {
                 continue
             }
+            let versionCode = Int(fields.first(where: { $0.fieldNumber == 3 })?.varintValue ?? 0)
             let appName = fields.first(where: { $0.fieldNumber == 5 })?.bytesValue
                 .flatMap { String(data: $0, encoding: .utf8) } ?? pkg
-            apps.append(InstalledQuickApp(packageName: pkg, fingerprint: fp, appName: appName))
+            apps.append(InstalledQuickApp(packageName: pkg, fingerprint: fp, versionCode: versionCode, appName: appName))
         }
         return apps
+    }
+
+    // MARK: - Direct BLE RPK Installation (20/1 Prepare -> 22/0 Upload Handshake -> Channel 2 Bulk Parts -> 20/2 Result)
+
+    static let uploadTypeQuickApp: UInt64 = 64
+
+    /// 20/1: INSTALL_PREPARE — announces `.rpk` package, versionCode & byte size before Channel 2 bulk upload
+    func buildPrepareRpkInstallCommand(packageName: String, versionCode: Int, size: Int) -> Data {
+        var cmd = ProtobufWriter()
+        cmd.writeVarint(fieldNumber: 1, value: 20) // THIRDPARTY_APP
+        cmd.writeVarint(fieldNumber: 2, value: 1)  // INSTALL_PREPARE
+        cmd.writeSubmessage(fieldNumber: 22) { tp in
+            tp.writeSubmessage(fieldNumber: 2) { start in
+                start.writeString(fieldNumber: 1, string: packageName)
+                start.writeVarint(fieldNumber: 2, value: UInt64(max(1, versionCode)))
+                start.writeVarint(fieldNumber: 3, value: UInt64(max(0, size)))
+            }
+        }
+        return cmd.data
+    }
+
+    /// Parses 20/1 reply (`thirdparty_app(22).install_reply(3){status(1), slice_length(2)}`)
+    static func parseRpkPrepareReply(from commandBody: Data) -> RpkPrepareReply? {
+        let root = ProtobufReader.parse(commandBody)
+        guard let tpBytes = root.first(where: { $0.fieldNumber == 22 })?.bytesValue else { return nil }
+        let tpFields = ProtobufReader.parse(tpBytes)
+        guard let replyBytes = tpFields.first(where: { $0.fieldNumber == 3 })?.bytesValue else { return nil }
+        let fields = ProtobufReader.parse(replyBytes)
+        let status = Int(Int64(bitPattern: fields.first(where: { $0.fieldNumber == 1 })?.varintValue ?? 0))
+        let slice = fields.first(where: { $0.fieldNumber == 2 })?.varintValue.map { Int($0) }
+        return RpkPrepareReply(status: status, sliceLength: (slice ?? 0) > 8 ? slice : nil)
+    }
+
+    /// Parses 20/2 unsolicited install result (`thirdparty_app(22).install_result(4){code(1), package(2), app(3)}`)
+    static func parseRpkInstallResult(from commandBody: Data) -> RpkInstallResult? {
+        let root = ProtobufReader.parse(commandBody)
+        guard let tpBytes = root.first(where: { $0.fieldNumber == 22 })?.bytesValue else { return nil }
+        let tpFields = ProtobufReader.parse(tpBytes)
+        guard let resBytes = tpFields.first(where: { $0.fieldNumber == 4 })?.bytesValue else { return nil }
+        let fields = ProtobufReader.parse(resBytes)
+        let code = Int(Int64(bitPattern: fields.first(where: { $0.fieldNumber == 1 })?.varintValue ?? 0))
+        var pkg = fields.first(where: { $0.fieldNumber == 2 })?.bytesValue.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        if pkg.isEmpty, let appBytes = fields.first(where: { $0.fieldNumber == 3 })?.bytesValue {
+            let appFields = ProtobufReader.parse(appBytes)
+            pkg = appFields.first(where: { $0.fieldNumber == 1 })?.bytesValue.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        }
+        return RpkInstallResult(code: code, packageName: pkg)
+    }
+
+    /// 22/0: DataUpload request (`Command{1: 22, 2: 0, 24: {1: {1: uploadType, 2: md5, 3: size}}}`)
+    func buildDataUploadRequestCommand(uploadType: UInt64 = uploadTypeQuickApp, data: Data) -> Data {
+        let md5 = Data(Insecure.MD5.hash(data: data))
+        var cmd = ProtobufWriter()
+        cmd.writeVarint(fieldNumber: 1, value: 22) // DATA_UPLOAD
+        cmd.writeVarint(fieldNumber: 2, value: 0)  // REQUEST
+        cmd.writeSubmessage(fieldNumber: 24) { up in
+            up.writeSubmessage(fieldNumber: 1) { req in
+                req.writeVarint(fieldNumber: 1, value: uploadType)
+                req.writeBytes(fieldNumber: 2, bytes: md5)
+                req.writeVarint(fieldNumber: 3, value: UInt64(data.count))
+            }
+        }
+        return cmd.data
+    }
+
+    /// Parses 22/0 ack (`data_upload(24).ack(2){md5(1), errno(2), resume(4), chunk_size(5)}`)
+    static func parseDataUploadAck(from commandBody: Data) -> DataUploadAck? {
+        let root = ProtobufReader.parse(commandBody)
+        guard let upBytes = root.first(where: { $0.fieldNumber == 24 })?.bytesValue else { return nil }
+        let upFields = ProtobufReader.parse(upBytes)
+        guard let ackBytes = upFields.first(where: { $0.fieldNumber == 2 })?.bytesValue else { return nil }
+        let fields = ProtobufReader.parse(ackBytes)
+        let md5 = fields.first(where: { $0.fieldNumber == 1 })?.bytesValue
+        let errno = Int(Int64(bitPattern: fields.first(where: { $0.fieldNumber == 2 })?.varintValue ?? 0))
+        let resume = Int(fields.first(where: { $0.fieldNumber == 4 })?.varintValue ?? 0)
+        let chunk = fields.first(where: { $0.fieldNumber == 5 })?.varintValue.map { Int($0) }
+        return DataUploadAck(md5: md5, errno: errno, resumePosition: resume, chunkSize: (chunk ?? 0) > 8 ? chunk : nil)
+    }
+
+    /// Builds Channel 2 bulk upload parts matching Band 10 firmware:
+    /// Blob = `0x00 | type | md5[16] | totalSize u32 LE | data[resume...] | IEEE CRC32 u32 LE`
+    /// Part i = `partCount u16 LE | (i+1) u16 LE | slice` (each <= chunkSize bytes)
+    static func buildDataUploadParts(
+        uploadType: UInt8 = 64,
+        data: Data,
+        resumePosition: Int = 0,
+        chunkSize: Int = 4096
+    ) -> [Data] {
+        let md5 = Data(Insecure.MD5.hash(data: data))
+        let safeResume = max(0, min(resumePosition, data.count))
+        var body = Data(capacity: 22 + (data.count - safeResume))
+        body.append(0x00)
+        body.append(uploadType)
+        body.append(md5)
+        var sizeLE = UInt32(data.count).littleEndian
+        body.append(Data(bytes: &sizeLE, count: 4))
+        if safeResume < data.count {
+            body.append(data.subdata(in: safeResume..<data.count))
+        }
+
+        var crcLE = ieeeCRC32(body).littleEndian
+        var blob = Data(capacity: body.count + 4)
+        blob.append(body)
+        blob.append(Data(bytes: &crcLE, count: 4))
+
+        let effectiveChunk = max(64, chunkSize)
+        let room = effectiveChunk - 4
+        let count = max(1, (blob.count + room - 1) / room)
+        var parts: [Data] = []
+        parts.reserveCapacity(count)
+
+        for i in 0..<count {
+            let start = i * room
+            let end = min(blob.count, start + room)
+            var part = Data(capacity: 4 + (end - start))
+            let c16 = UInt16(count)
+            let idx16 = UInt16(i + 1) // 1-based part index
+            part.append(UInt8(c16 & 0xFF))
+            part.append(UInt8(c16 >> 8))
+            part.append(UInt8(idx16 & 0xFF))
+            part.append(UInt8(idx16 >> 8))
+            part.append(blob.subdata(in: start..<end))
+            parts.append(part)
+        }
+        return parts
+    }
+
+    static func ieeeCRC32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >>= 1
+                }
+            }
+        }
+        return ~crc
     }
 
     /// 20/7: SYNC_PHONE_APP_STATUS (status = 1 CONNECTED) so Vela `@system.interconnect` opens

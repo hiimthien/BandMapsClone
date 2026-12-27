@@ -12,3 +12,4 @@ vela-rpk/node_modules/
 vela-rpk/build/
 vela-rpk/dist/
 *.rpk
+!ios/BandMaps/Resources/bandmaps.rpk

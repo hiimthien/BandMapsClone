@@ -126,6 +126,22 @@ struct ContentView: View {
                         .padding(.top, 8)
                 }
 
+                if let progress = bandManager.rpkInstallProgress {
+                    VStack(spacing: 4) {
+                        Text(bandManager.rpkInstallStatusText ?? "Đang tự cài BandMaps lên Mi Band 10...")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                        ProgressView(value: progress)
+                            .tint(.cyan)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
                 if let clipLink = detectedClipboardLink {
                     HStack(spacing: 8) {
                         Button {

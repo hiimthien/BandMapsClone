@@ -58,6 +58,11 @@ final class MiBandManager: NSObject, ObservableObject {
     /// Fired when the user swipes or taps on Mi Band 10 to pan/recenter the live Apple Map
     var onBandMapCommand: (@MainActor (WatchMapCommand) -> Void)?
 
+    private enum QueuedPayload {
+        case command(protobuf: Data, encrypted: Bool)
+        case bulkPart(Data)
+    }
+
     private struct PendingL1Frame {
         let seq: UInt8
         let frame: Data
@@ -84,7 +89,8 @@ final class MiBandManager: NSObject, ObservableObject {
     private var rxBuffer: [UInt8] = []
     private var controlWriteQueue: [(Data, CBCharacteristic)] = []
     private var dataWriteQueue: [(Data, CBCharacteristic)] = []
-    private var pendingDataFrames: [PendingL1Frame] = []
+    /// Payloads queued BEFORE L1 seq assignment so dropping/reordering never creates an L1 seq gap!
+    private var pendingPayloads: [QueuedPayload] = []
     private var inFlightFrames: [PendingL1Frame] = []
     private let maxInFlightFrames = 3
     private var ackWatchdogTask: Task<Void, Never>?
@@ -208,7 +214,7 @@ final class MiBandManager: NSObject, ObservableObject {
         rxBuffer.removeAll()
         controlWriteQueue.removeAll()
         dataWriteQueue.removeAll()
-        pendingDataFrames.removeAll()
+        pendingPayloads.removeAll()
         inFlightFrames.removeAll()
         sessionOpened = false
         isVelaAppReady = false
@@ -429,7 +435,7 @@ final class MiBandManager: NSObject, ObservableObject {
             return
         }
         // Avoid piling up chunks if previous image is still streaming over BLE
-        guard pendingDataFrames.count <= 3 else { return }
+        guard pendingPayloads.count <= 3 else { return }
 
         let now = Date()
         guard force || now.timeIntervalSince(lastLiveMapPushDate) >= 1.5 else { return }
@@ -471,7 +477,7 @@ final class MiBandManager: NSObject, ObservableObject {
             }
 
             await MainActor.run {
-                guard let self, self.bleProtocol.isAuthenticated, self.pendingDataFrames.count <= 3 else { return }
+                guard let self, self.bleProtocol.isAuthenticated, !self.isInstallingRpk, self.pendingPayloads.count <= 3 else { return }
                 for chunkBytes in chunkPayloads {
                     let cmd = self.bleProtocol.buildSendRawPhoneMessageCommand(
                         packageName: pkgName,
@@ -493,7 +499,7 @@ final class MiBandManager: NSObject, ObservableObject {
             return
         }
         // Let urgent turn/overspeed alerts jump ahead of image chunks; skip non-urgent ticks if busy
-        if !urgent && pendingDataFrames.count > 4 { return }
+        if !urgent && pendingPayloads.count > 4 { return }
         do {
             let cmd = try bleProtocol.buildSendPhoneMessageCommand(
                 packageName: config.velaPackageName,
@@ -509,20 +515,17 @@ final class MiBandManager: NSObject, ObservableObject {
     }
 
     private func sendCommand(_ protobuf: Data, encrypted: Bool, urgent: Bool = false) {
-        let encoded = bleProtocol.encodeCommandFrameWithSeq(protobuf, encrypted: encrypted)
-        let item = PendingL1Frame(seq: encoded.seq, frame: encoded.frame, isRpkBulkPart: false)
-        if urgent && !pendingDataFrames.isEmpty {
-            pendingDataFrames.insert(item, at: 0)
+        let item = QueuedPayload.command(protobuf: protobuf, encrypted: encrypted)
+        if urgent && !pendingPayloads.isEmpty {
+            pendingPayloads.insert(item, at: 0)
         } else {
-            pendingDataFrames.append(item)
+            pendingPayloads.append(item)
         }
         flushPendingDataFrames()
     }
 
     private func sendBulkDataPart(_ partBytes: Data) {
-        let encoded = bleProtocol.encodeBulkDataFrameWithSeq(partBytes)
-        let item = PendingL1Frame(seq: encoded.seq, frame: encoded.frame, isRpkBulkPart: true)
-        pendingDataFrames.append(item)
+        pendingPayloads.append(.bulkPart(partBytes))
         flushPendingDataFrames()
     }
 
@@ -551,8 +554,8 @@ final class MiBandManager: NSObject, ObservableObject {
             : "Đang chuẩn bị cài BandMaps lên Mi Band 10..."
         log(.tx, "→ Tự động cài \(config.velaPackageName) (\(data.count / 1024) KB) thẳng sang Mi Band 10 qua BLE (không cần AstroBox)...")
 
-        // Clear any pending map chunks so bulk RPK transfer gets 100% BLE bandwidth
-        pendingDataFrames.removeAll()
+        // Safely clear un-sequenced pending map chunks (no L1 seq gap possible!)
+        pendingPayloads.removeAll()
         let prepCmd = bleProtocol.buildPrepareRpkInstallCommand(
             packageName: config.velaPackageName,
             versionCode: bundledRpkVersionCode,
@@ -608,9 +611,18 @@ final class MiBandManager: NSObject, ObservableObject {
     }
 
     private func flushPendingDataFrames() {
-        while inFlightFrames.count < maxInFlightFrames && !pendingDataFrames.isEmpty {
-            var next = pendingDataFrames.removeFirst()
-            next.sentAt = Date()
+        let windowLimit = isInstallingRpk ? 2 : maxInFlightFrames
+        while inFlightFrames.count < windowLimit && !pendingPayloads.isEmpty {
+            let queued = pendingPayloads.removeFirst()
+            let next: PendingL1Frame
+            switch queued {
+            case .command(let protobuf, let encrypted):
+                let enc = bleProtocol.encodeCommandFrameWithSeq(protobuf, encrypted: encrypted)
+                next = PendingL1Frame(seq: enc.seq, frame: enc.frame, isRpkBulkPart: false, sentAt: Date())
+            case .bulkPart(let partBytes):
+                let enc = bleProtocol.encodeBulkDataFrameWithSeq(partBytes)
+                next = PendingL1Frame(seq: enc.seq, frame: enc.frame, isRpkBulkPart: true, sentAt: Date())
+            }
             inFlightFrames.append(next)
             enqueueChunks(next.frame, highPriority: false)
         }
@@ -636,13 +648,17 @@ final class MiBandManager: NSObject, ObservableObject {
             rpkInstallProgress = min(0.95, 0.08 + ratio * 0.87)
             rpkInstallStatusText = "Đang cài BandMaps lên Mi Band 10... \(Int((rpkInstallProgress ?? 0) * 100))%"
 
-            if rpkAckedParts >= rpkTotalParts && !pendingDataFrames.contains(where: { $0.isRpkBulkPart }) && !inFlightFrames.contains(where: { $0.isRpkBulkPart }) {
+            let hasMoreBulkPending = pendingPayloads.contains {
+                if case .bulkPart = $0 { return true }
+                return false
+            }
+            if rpkAckedParts >= rpkTotalParts && !hasMoreBulkPending && !inFlightFrames.contains(where: { $0.isRpkBulkPart }) {
                 rpkInstallStatusText = "Đã gửi xong \(rpkTotalParts)/\(rpkTotalParts) gói — đồng hồ đang giải nén..."
                 log(.info, "Đã truyền đủ \(rpkTotalParts) phần bandmaps.rpk! Đang chờ Mi Band 10 hoàn tất cài đặt...")
-                // Wait for 20/2 install result, with automatic 4.5s fallback list refresh (spec §5)
+                // Wait for 20/2 install result, with automatic 5.5s fallback list refresh (spec §5)
                 rpkVerifyFallbackTask?.cancel()
                 rpkVerifyFallbackTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 4_500_000_000)
+                    try? await Task.sleep(nanoseconds: 5_500_000_000)
                     guard let self, !Task.isCancelled, self.isInstallingRpk else { return }
                     self.log(.info, "Kiểm tra danh sách ứng dụng (20/0) sau khi cài...")
                     self.sendCommand(self.bleProtocol.buildGetInstalledAppsCommand(), encrypted: true, urgent: true)
@@ -672,9 +688,11 @@ final class MiBandManager: NSObject, ObservableObject {
             return
         }
         ackWatchdogTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            let waitNs: UInt64 = (self?.isInstallingRpk == true) ? 6_000_000_000 : 2_200_000_000
+            try? await Task.sleep(nanoseconds: waitNs)
             guard let self, !Task.isCancelled, !self.inFlightFrames.isEmpty else { return }
-            if self.inFlightFrames[0].retries < 1 {
+            let maxRetries = self.inFlightFrames[0].isRpkBulkPart ? 3 : 1
+            if self.inFlightFrames[0].retries < maxRetries {
                 self.inFlightFrames[0].retries += 1
                 self.inFlightFrames[0].sentAt = Date()
                 self.enqueueChunks(self.inFlightFrames[0].frame, highPriority: false)
@@ -895,18 +913,19 @@ final class MiBandManager: NSObject, ObservableObject {
                 finishRpkInstallState(statusMessage: "Lỗi truyền tệp: \(reason)", success: false)
                 return
             }
-            let chunkSize = ack.chunkSize ?? rpkPrepareSliceLength ?? 4096
+            // Match OronBox BLE V2 exactly: default sliceLength = 244 (never 4096 on BLE!), fragment = sliceLength - 6
+            let sliceLength = ack.chunkSize ?? rpkPrepareSliceLength ?? 244
             let parts = XiaomiBLEProtocol.buildDataUploadParts(
                 uploadType: 64,
                 data: rpkData,
                 resumePosition: ack.resumePosition,
-                chunkSize: chunkSize
+                sliceLength: sliceLength
             )
             rpkTotalParts = parts.count
             rpkAckedParts = 0
             rpkInstallProgress = 0.08
             rpkInstallStatusText = "Đang cài BandMaps lên Mi Band 10... 8%"
-            log(.tx, "→ Bắt đầu bắn \(parts.count) gói Channel 2 (chunkSize=\(chunkSize)B, resume=\(ack.resumePosition))...")
+            log(.tx, "→ 22/0 OK (ackSlice=\(ack.chunkSize ?? 0), prepSlice=\(rpkPrepareSliceLength ?? 0), dùng=\(sliceLength)B, L2<=\(sliceLength)B, resume=\(ack.resumePosition), \(parts.count) gói)...")
             for part in parts {
                 sendBulkDataPart(part)
             }

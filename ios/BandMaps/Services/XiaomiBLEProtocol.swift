@@ -511,23 +511,25 @@ final class XiaomiBLEProtocol {
         return DataUploadAck(md5: md5, errno: errno, resumePosition: resume, chunkSize: (chunk ?? 0) > 8 ? chunk : nil)
     }
 
-    /// Builds Channel 2 bulk upload parts matching Band 10 firmware:
-    /// Blob = `0x00 | type | md5[16] | totalSize u32 LE | data[resume...] | IEEE CRC32 u32 LE`
-    /// Part i = `partCount u16 LE | (i+1) u16 LE | slice` (each <= chunkSize bytes)
+    /// Builds Channel 2 bulk upload parts matching OronBox / Band 10 BLE V2 firmware exactly:
+    /// Blob = `0x00 | type | md5(fullFile)[16] | remainingLength u32 LE | data[resume...] | IEEE CRC32 u32 LE`
+    /// Each L2 packet = `0x02 | 0x01 | totalParts u16 LE | partIndex(1..N) u16 LE | fragment`
+    /// Total L2 packet size <= `sliceLength` => `fragmentMaxLen = sliceLength - 6`!
     static func buildDataUploadParts(
         uploadType: UInt8 = 64,
         data: Data,
         resumePosition: Int = 0,
-        chunkSize: Int = 4096
+        sliceLength: Int = 244
     ) -> [Data] {
         let md5 = Data(Insecure.MD5.hash(data: data))
         let safeResume = max(0, min(resumePosition, data.count))
-        var body = Data(capacity: 22 + (data.count - safeResume))
+        let remainingLength = data.count - safeResume
+        var body = Data(capacity: 22 + remainingLength)
         body.append(0x00)
         body.append(uploadType)
         body.append(md5)
-        var sizeLE = UInt32(data.count).littleEndian
-        body.append(Data(bytes: &sizeLE, count: 4))
+        var remLenLE = UInt32(remainingLength).littleEndian
+        body.append(Data(bytes: &remLenLE, count: 4))
         if safeResume < data.count {
             body.append(data.subdata(in: safeResume..<data.count))
         }
@@ -537,8 +539,9 @@ final class XiaomiBLEProtocol {
         blob.append(body)
         blob.append(Data(bytes: &crcLE, count: 4))
 
-        let effectiveChunk = max(64, chunkSize)
-        let room = effectiveChunk - 4
+        // Crucial: expectedSliceLength includes 2-byte L2 header (0x02, 0x01) + 4-byte part header = 6 bytes!
+        let safeSlice = max(64, sliceLength)
+        let room = safeSlice - 6
         let count = max(1, (blob.count + room - 1) / room)
         var parts: [Data] = []
         parts.reserveCapacity(count)

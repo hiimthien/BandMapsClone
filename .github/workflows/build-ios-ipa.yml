@@ -20,7 +20,16 @@ jobs:
           xcodebuild -version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip \
+              && unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen_pkg \
+              && sudo cp /tmp/xcodegen_pkg/xcodegen/bin/xcodegen /usr/local/bin/xcodegen \
+              && sudo mkdir -p /usr/local/share/xcodegen \
+              && sudo cp -R /tmp/xcodegen_pkg/xcodegen/share/xcodegen/* /usr/local/share/xcodegen/ \
+              || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install xcodegen
+          fi
+          xcodegen --version
 
       - name: Generate BandMaps.xcodeproj
         working-directory: ios

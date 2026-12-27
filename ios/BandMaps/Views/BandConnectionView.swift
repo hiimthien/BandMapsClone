@@ -229,6 +229,41 @@ struct BandConnectionView: View {
                     Text("Xác thực BLE Xiaomi & Liên kết chia sẻ")
                 }
 
+                // Optional Advanced Vietnam Search Keys (OSM Photon/Nominatim already works out-of-the-box!)
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Goong.io API Key (tùy chọn — chuyên địa chỉ/hẻm VN)")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        TextField("Bỏ trống để dùng OSM + Apple Maps miễn phí", text: Binding(
+                            get: { bandManager.config.goongApiKey ?? "" },
+                            set: { bandManager.config.goongApiKey = $0.isEmpty ? nil : $0 }
+                        ))
+                        .font(.system(.footnote, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Google Places API Key (tùy chọn)")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        TextField("Bỏ trống nếu không cần", text: Binding(
+                            get: { bandManager.config.googlePlacesApiKey ?? "" },
+                            set: { bandManager.config.googlePlacesApiKey = $0.isEmpty ? nil : $0 }
+                        ))
+                        .font(.system(.footnote, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    }
+
+                    Text("Mặc định app đã tìm song song Apple Maps + OpenStreetMap Việt Nam (Photon/Nominatim) miễn phí và hỗ trợ bấm 1 chạm nhảy sang Google Maps rồi tự bắt link vừa copy.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("Tìm kiếm địa chỉ nâng cao Việt Nam")
+                }
+
                 // Navigation Alert & Voice Guidance Preferences
                 Section("Giọng nói, cảnh báo rẽ & tốc độ") {
                     Toggle("Chỉ đường giọng nói tiếng Việt", isOn: $bandManager.config.voiceGuidanceEnabled)

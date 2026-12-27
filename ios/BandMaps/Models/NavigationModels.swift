@@ -289,6 +289,16 @@ struct BandNavigationPayload: Codable, Equatable {
     let sun: Int
     /// Roundabout exit number (1...8, or 0 if not a roundabout)
     let ex: Int?
+    /// Image ID of the currently displayed 212x520 PNG that (ox, oy, px, py) are anchored to
+    let mid: Int?
+    /// Smooth live map pixel offset X relative to displayed PNG (-16...16)
+    let ox: Int?
+    /// Smooth live map pixel offset Y relative to displayed PNG (-24...28)
+    let oy: Int?
+    /// Live GPS chevron overlay center X (0...212)
+    let px: Int?
+    /// Live GPS chevron overlay center Y (0...520)
+    let py: Int?
 
     static let idle = BandNavigationPayload(
         v: 1,
@@ -308,6 +318,11 @@ struct BandNavigationPayload: Codable, Equatable {
         ndir: nil,
         prg: 0,
         sun: 0,
-        ex: nil
+        ex: nil,
+        mid: nil,
+        ox: 0,
+        oy: 0,
+        px: 106,
+        py: 338
     )
 }

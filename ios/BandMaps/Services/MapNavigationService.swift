@@ -8,9 +8,16 @@ final class MapNavigationService: NSObject, ObservableObject {
     @Published var searchQuery: String = "" {
         didSet {
             completer.queryFragment = searchQuery
+            if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 {
+                extendedResults = []
+                isSearchingExtended = false
+                extendedSearchTask?.cancel()
+            }
         }
     }
     @Published var searchCompletions: [MKLocalSearchCompletion] = []
+    @Published var extendedResults: [MapPlace] = []
+    @Published var isSearchingExtended: Bool = false
     @Published var poiResults: [MapPlace] = []
     @Published var isSearching: Bool = false
 
@@ -50,6 +57,7 @@ final class MapNavigationService: NSObject, ObservableObject {
 
     private let completer = MKLocalSearchCompleter()
     private var lastRerouteDate: Date = .distantPast
+    private var extendedSearchTask: Task<Void, Never>?
 
     override init() {
         super.init()
@@ -121,9 +129,8 @@ final class MapNavigationService: NSObject, ObservableObject {
         )
         isSearching = true
         defer { isSearching = false }
-        do {
-            let response = try await MKLocalSearch(request: request).start()
-            guard let item = response.mapItems.first else { return nil }
+        if let response = try? await MKLocalSearch(request: request).start(),
+           let item = response.mapItems.first {
             let place = MapPlace(
                 name: item.name ?? query,
                 subtitle: item.placemark.title ?? "",
@@ -131,9 +138,265 @@ final class MapNavigationService: NSObject, ObservableObject {
             )
             selectedDestination = place
             return place
-        } catch {
-            routeErrorMessage = "Không tìm thấy địa điểm '\(query)'."
-            return nil
+        }
+        // Fallback: query Vietnam OSM (Photon + Nominatim) when Apple Maps misses alleys/communes
+        let osmHits = await fetchVietnamOSMPlaces(query: query, near: center)
+        if let first = osmHits.first {
+            selectedDestination = first
+            return first
+        }
+        routeErrorMessage = "Không tìm thấy địa điểm '\(query)'."
+        return nil
+    }
+
+    // MARK: - Multi-Engine Vietnam Search (Goong / Google Places / Photon + Nominatim OSM)
+
+    func scheduleExtendedSearch(
+        query: String,
+        near center: CLLocationCoordinate2D,
+        goongApiKey: String?,
+        googleApiKey: String?
+    ) {
+        extendedSearchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, !MapLinkParser.looksLikeMapLinkOrCoordinate(trimmed) else {
+            extendedResults = []
+            isSearchingExtended = false
+            return
+        }
+
+        extendedSearchTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.isSearchingExtended = true
+            defer { self.isSearchingExtended = false }
+
+            var merged: [MapPlace] = []
+
+            // 1. Optional Goong.io Vietnam API (best VN alleys/house numbers if user sets a free key)
+            if let key = goongApiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+                let goongPlaces = await self.fetchGoongPlaces(query: trimmed, near: center, apiKey: key)
+                merged.append(contentsOf: goongPlaces)
+            }
+
+            // 2. Optional Google Places Text Search (if user sets personal Google Maps API key)
+            if merged.isEmpty, let gKey = googleApiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !gKey.isEmpty {
+                let googlePlaces = await self.fetchGooglePlaces(query: trimmed, near: center, apiKey: gKey)
+                merged.append(contentsOf: googlePlaces)
+            }
+
+            // 3. Always-free Vietnam OpenStreetMap fallback (Photon + Nominatim) — works with 0 API key!
+            if merged.count < 5 {
+                let osmPlaces = await self.fetchVietnamOSMPlaces(query: trimmed, near: center)
+                for p in osmPlaces {
+                    let isDup = merged.contains { existing in
+                        abs(existing.coordinate.latitude - p.coordinate.latitude) < 0.0005 &&
+                        abs(existing.coordinate.longitude - p.coordinate.longitude) < 0.0005
+                    }
+                    if !isDup { merged.append(p) }
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            self.extendedResults = Array(merged.prefix(10))
+        }
+    }
+
+    private func fetchVietnamOSMPlaces(query: String, near center: CLLocationCoordinate2D) async -> [MapPlace] {
+        async let photon = fetchPhotonPlaces(query: query, near: center)
+        async let nominatim = fetchNominatimPlaces(query: query)
+        let (pList, nList) = await (photon, nominatim)
+
+        var combined: [MapPlace] = []
+        for item in (nList + pList) {
+            let dup = combined.contains {
+                abs($0.coordinate.latitude - item.coordinate.latitude) < 0.0005 &&
+                abs($0.coordinate.longitude - item.coordinate.longitude) < 0.0005
+            }
+            if !dup { combined.append(item) }
+        }
+        return combined
+    }
+
+    private func fetchNominatimPlaces(query: String) async -> [MapPlace] {
+        var comps = URLComponents(string: "https://nominatim.openstreetmap.org/search")
+        comps?.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "format", value: "jsonv2"),
+            URLQueryItem(name: "countrycodes", value: "vn"),
+            URLQueryItem(name: "accept-language", value: "vi"),
+            URLQueryItem(name: "addressdetails", value: "1"),
+            URLQueryItem(name: "limit", value: "7")
+        ]
+        guard let url = comps?.url else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 6
+        req.setValue("BandMapsClone-iOS/1.1 (hiimthien)", forHTTPHeaderField: "User-Agent")
+
+        struct NominatimItem: Decodable {
+            let lat: String
+            let lon: String
+            let name: String?
+            let display_name: String?
+        }
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let items = try? JSONDecoder().decode([NominatimItem].self, from: data) else {
+            return []
+        }
+        return items.compactMap { item in
+            guard let lat = Double(item.lat), let lon = Double(item.lon) else { return nil }
+            let full = item.display_name ?? query
+            let firstPart = full.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? query
+            let title = (item.name?.isEmpty == false) ? item.name! : firstPart
+            return MapPlace(
+                name: title,
+                subtitle: "OSM • \(full)",
+                coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            )
+        }
+    }
+
+    private func fetchPhotonPlaces(query: String, near center: CLLocationCoordinate2D) async -> [MapPlace] {
+        var comps = URLComponents(string: "https://photon.komoot.io/api/")
+        comps?.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "lat", value: String(format: "%.5f", center.latitude)),
+            URLQueryItem(name: "lon", value: String(format: "%.5f", center.longitude)),
+            URLQueryItem(name: "limit", value: "7")
+        ]
+        guard let url = comps?.url else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5
+        req.setValue("BandMapsClone-iOS/1.1", forHTTPHeaderField: "User-Agent")
+
+        struct PhotonResp: Decodable {
+            struct Feature: Decodable {
+                struct Geom: Decodable { let coordinates: [Double] }
+                struct Props: Decodable {
+                    let name: String?
+                    let housenumber: String?
+                    let street: String?
+                    let district: String?
+                    let city: String?
+                    let state: String?
+                    let countrycode: String?
+                }
+                let geometry: Geom
+                let properties: Props
+            }
+            let features: [Feature]
+        }
+
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let decoded = try? JSONDecoder().decode(PhotonResp.self, from: data) else {
+            return []
+        }
+
+        return decoded.features.compactMap { feat in
+            guard feat.geometry.coordinates.count >= 2 else { return nil }
+            let lon = feat.geometry.coordinates[0]
+            let lat = feat.geometry.coordinates[1]
+            // Prioritize Vietnam bounding box
+            if let cc = feat.properties.countrycode, cc.uppercased() != "VN" { return nil }
+            let p = feat.properties
+            let addrHead = [p.housenumber, p.street].compactMap { $0 }.joined(separator: " ")
+            let title = (p.name?.isEmpty == false) ? p.name! : (addrHead.isEmpty ? query : addrHead)
+            let subParts = [addrHead.isEmpty || addrHead == title ? nil : addrHead, p.district, p.city, p.state]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+            return MapPlace(
+                name: title,
+                subtitle: "OSM • \(subParts.joined(separator: ", "))",
+                coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            )
+        }
+    }
+
+    private func fetchGoongPlaces(query: String, near center: CLLocationCoordinate2D, apiKey: String) async -> [MapPlace] {
+        var comps = URLComponents(string: "https://rsapi.goong.io/Place/AutoComplete")
+        comps?.queryItems = [
+            URLQueryItem(name: "api_key", value: apiKey),
+            URLQueryItem(name: "input", value: query),
+            URLQueryItem(name: "location", value: String(format: "%.5f,%.5f", center.latitude, center.longitude)),
+            URLQueryItem(name: "limit", value: "5")
+        ]
+        guard let url = comps?.url else { return [] }
+        struct GoongAC: Decodable {
+            struct Pred: Decodable {
+                let place_id: String
+                let description: String
+            }
+            let predictions: [Pred]?
+        }
+        guard let (data, _) = try? await URLSession.shared.data(from: url),
+              let ac = try? JSONDecoder().decode(GoongAC.self, from: data),
+              let preds = ac.predictions else { return [] }
+
+        var results: [MapPlace] = []
+        for pred in preds.prefix(4) {
+            var dComps = URLComponents(string: "https://rsapi.goong.io/Place/Detail")
+            dComps?.queryItems = [
+                URLQueryItem(name: "api_key", value: apiKey),
+                URLQueryItem(name: "place_id", value: pred.place_id)
+            ]
+            guard let dUrl = dComps?.url else { continue }
+            struct GoongDetail: Decodable {
+                struct Result: Decodable {
+                    struct Geom: Decodable {
+                        struct Loc: Decodable { let lat: Double; let lng: Double }
+                        let location: Loc
+                    }
+                    let name: String?
+                    let formatted_address: String?
+                    let geometry: Geom
+                }
+                let result: Result?
+            }
+            if let (dData, _) = try? await URLSession.shared.data(from: dUrl),
+               let detail = try? JSONDecoder().decode(GoongDetail.self, from: dData),
+               let r = detail.result {
+                results.append(MapPlace(
+                    name: r.name ?? pred.description,
+                    subtitle: "Goong VN • \(r.formatted_address ?? pred.description)",
+                    coordinate: CLLocationCoordinate2D(latitude: r.geometry.location.lat, longitude: r.geometry.location.lng)
+                ))
+            }
+        }
+        return results
+    }
+
+    private func fetchGooglePlaces(query: String, near center: CLLocationCoordinate2D, apiKey: String) async -> [MapPlace] {
+        var comps = URLComponents(string: "https://maps.googleapis.com/maps/api/place/textsearch/json")
+        comps?.queryItems = [
+            URLQueryItem(name: "query", value: query),
+            URLQueryItem(name: "location", value: String(format: "%.5f,%.5f", center.latitude, center.longitude)),
+            URLQueryItem(name: "radius", value: "30000"),
+            URLQueryItem(name: "language", value: "vi"),
+            URLQueryItem(name: "region", value: "vn"),
+            URLQueryItem(name: "key", value: apiKey)
+        ]
+        guard let url = comps?.url else { return [] }
+        struct GResp: Decodable {
+            struct Item: Decodable {
+                struct Geom: Decodable {
+                    struct Loc: Decodable { let lat: Double; let lng: Double }
+                    let location: Loc
+                }
+                let name: String
+                let formatted_address: String?
+                let geometry: Geom
+            }
+            let results: [Item]?
+        }
+        guard let (data, _) = try? await URLSession.shared.data(from: url),
+              let resp = try? JSONDecoder().decode(GResp.self, from: data),
+              let items = resp.results else { return [] }
+        return items.prefix(6).map { item in
+            MapPlace(
+                name: item.name,
+                subtitle: "Google • \(item.formatted_address ?? "")",
+                coordinate: CLLocationCoordinate2D(latitude: item.geometry.location.lat, longitude: item.geometry.location.lng)
+            )
         }
     }
 

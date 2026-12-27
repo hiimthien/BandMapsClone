@@ -11,10 +11,70 @@ struct MiniMapRenderer {
         let nextTurnPoint: [Int]?
     }
 
+    /// Calibrated geographic anchor of a streamed 212x520 PNG snapshot, enabling
+    /// sub-second smooth map gliding + live GPS puck tracking over tiny 125B BLE packets.
+    struct LiveMapAnchor {
+        let imageId: Int
+        let originLocation: CLLocationCoordinate2D
+        let headingDegrees: Double
+        let pixelsPerMeter: Double
+        let puckAnchorX: Double
+        let puckAnchorY: Double
+    }
+
+    struct LiveMapSnapshot {
+        let pngData: Data
+        let originLocation: CLLocationCoordinate2D
+        let headingDegrees: Double
+        let pixelsPerMeter: Double
+        let puckAnchorX: Double
+        let puckAnchorY: Double
+    }
+
+    struct LiveMotionDelta {
+        let mapOffX: Int
+        let mapOffY: Int
+        let puckX: Int
+        let puckY: Int
+    }
+
+    /// Computes real-time map glide `(ox, oy)` and live GPS puck `(px, py)` relative to the
+    /// currently displayed PNG on Mi Band 10 so the map slides smoothly under the arrow like Google Maps!
+    static func computeLiveMotion(
+        currentLocation: CLLocationCoordinate2D,
+        anchor: LiveMapAnchor
+    ) -> LiveMotionDelta {
+        let latRad = anchor.originLocation.latitude * .pi / 180.0
+        let east = (currentLocation.longitude - anchor.originLocation.longitude) * 111_412.84 * max(0.2, cos(latRad))
+        let north = (currentLocation.latitude - anchor.originLocation.latitude) * 111_132.92
+
+        let hRad = anchor.headingDegrees * .pi / 180.0
+        let localRight = east * cos(hRad) - north * sin(hRad)
+        let localForward = east * sin(hRad) + north * cos(hRad)
+
+        let dx = localRight * anchor.pixelsPerMeter
+        let dy = -localForward * anchor.pixelsPerMeter
+
+        // Glide the map image under the arrow (clamped safely inside pill margins)
+        let offX = max(-16.0, min(16.0, -dx))
+        let offY = max(-24.0, min(28.0, -dy))
+
+        // Any movement beyond the glide margin smoothly advances the live GPS puck along the cyan route
+        let puckX = max(22.0, min(190.0, anchor.puckAnchorX + dx + offX))
+        let puckY = max(130.0, min(445.0, anchor.puckAnchorY + dy + offY))
+
+        return LiveMotionDelta(
+            mapOffX: Int(offX.rounded()),
+            mapOffY: Int(offY.rounded()),
+            puckX: Int(puckX.rounded()),
+            puckY: Int(puckY.rounded())
+        )
+    }
+
     /// Renders a real live Apple Maps Dark Mode at EXACT native Mi Band 10 resolution (212x520 @ 1x)
-    /// as a compact, color-quantized 32-bit RGBA PNG (`colorType = 6`) so Mi Band 10's Vela LVGL PNG decoder
-    /// renders 100% natively with ZERO JPEG RGB565/ARGB8888 50%-split glitch!
-    static func renderLiveAppleMapJPEG(
+    /// as a compact, color-quantized 32-bit RGBA PNG (`colorType = 6`, ~5-7KB) with exact camera calibration
+    /// so Mi Band 10 glides the map & GPS chevron smoothly between PNG refreshes.
+    static func renderLiveAppleMapSnapshot(
         polyline: MKPolyline?,
         userLocation: CLLocationCoordinate2D,
         headingDegrees: Double,
@@ -22,7 +82,7 @@ struct MiniMapRenderer {
         zoomMeters: Double = 360,
         panForwardMeters: Double = 0,
         panRightMeters: Double = 0
-    ) async -> Data? {
+    ) async -> LiveMapSnapshot? {
         let mapSize = CGSize(width: 212, height: 520)
         let options = MKMapSnapshotter.Options()
         options.size = mapSize
@@ -54,6 +114,15 @@ struct MiniMapRenderer {
 
         let snapshotter = MKMapSnapshotter(options: options)
         guard let snapshot = try? await snapshotter.start() else { return nil }
+
+        // Measure exact pixels-per-meter from the real MKMapSnapshotter projection
+        let up = snapshot.point(for: userLocation)
+        let probeNorth = CLLocationCoordinate2D(
+            latitude: userLocation.latitude + (50.0 / 111_132.92),
+            longitude: userLocation.longitude
+        )
+        let probePt = snapshot.point(for: probeNorth)
+        let calibratedPPM = max(0.08, hypot(probePt.x - up.x, probePt.y - up.y) / 50.0)
 
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
@@ -105,30 +174,21 @@ struct MiniMapRenderer {
                     ring.stroke()
                 }
             }
-
-            // Draw compact Apple/Google Maps style GPS puck at user's exact location
-            let up = snapshot.point(for: userLocation)
-            let haloRect = CGRect(x: up.x - 15, y: up.y - 15, width: 30, height: 30)
-            UIColor(red: 0.14, green: 0.70, blue: 1.0, alpha: 0.25).setFill()
-            UIBezierPath(ovalIn: haloRect).fill()
-
-            let puckRect = CGRect(x: up.x - 9, y: up.y - 9, width: 18, height: 18)
-            UIColor.white.setFill()
-            UIBezierPath(ovalIn: puckRect).fill()
-
-            let arrow = UIBezierPath()
-            arrow.move(to: CGPoint(x: up.x, y: up.y - 6.0))
-            arrow.addLine(to: CGPoint(x: up.x + 4.8, y: up.y + 4.4))
-            arrow.addLine(to: CGPoint(x: up.x, y: up.y + 1.8))
-            arrow.addLine(to: CGPoint(x: up.x - 4.8, y: up.y + 4.4))
-            arrow.close()
-            UIColor.systemBlue.setFill()
-            arrow.fill()
+            // Note: Live GPS puck is rendered as a smooth hardware overlay on Mi Band 10 (not statically baked!)
         }
 
-        // Quantize RGB to 16-level bands inside a guaranteed 32-bit RGBA PNG (`colorType = 6`, ~6-10KB!)
-        // so Vela LVGL decodes 4-byte ARGB8888 pixels cleanly with zero red/blue half-screen corruption.
-        return encodeCompactRGBA32PNG(from: composed) ?? composed.pngData()
+        // Quantize RGB to crisp 8-level bands inside a guaranteed 32-bit RGBA PNG (`colorType = 6`, ~4.5-6.5KB!)
+        guard let png = encodeCompactRGBA32PNG(from: composed) ?? composed.pngData() else {
+            return nil
+        }
+        return LiveMapSnapshot(
+            pngData: png,
+            originLocation: userLocation,
+            headingDegrees: headingDegrees,
+            pixelsPerMeter: calibratedPPM,
+            puckAnchorX: Double(up.x),
+            puckAnchorY: Double(up.y)
+        )
     }
 
     private static func encodeCompactRGBA32PNG(from image: UIImage) -> Data? {
@@ -161,9 +221,9 @@ struct MiniMapRenderer {
             var i = 0
             let total = bytes.count
             while i + 3 < total {
-                bytes[i] = bytes[i] & 0xF0
-                bytes[i + 1] = bytes[i + 1] & 0xF0
-                bytes[i + 2] = bytes[i + 2] & 0xF0
+                bytes[i] = bytes[i] & 0xE0
+                bytes[i + 1] = bytes[i + 1] & 0xE0
+                bytes[i + 2] = bytes[i + 2] & 0xE0
                 bytes[i + 3] = 255
                 i += 4
             }

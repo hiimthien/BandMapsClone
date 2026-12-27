@@ -11,6 +11,20 @@ enum MapLinkParser {
         case unrecognized
     }
 
+    /// Quick synchronous check to detect if clipboard contains a Google/Apple Maps URL or raw lat,lng pair.
+    static func looksLikeMapLinkOrCoordinate(_ rawInput: String) -> Bool {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count < 1200 else { return false }
+        if extractLatLngPair(from: trimmed) != nil { return true }
+        let lower = trimmed.lowercased()
+        return lower.contains("maps.app.goo.gl")
+            || lower.contains("goo.gl/maps")
+            || lower.contains("google.com/maps")
+            || lower.contains("maps.google.")
+            || lower.contains("maps.apple.com")
+            || lower.contains("bandmaps://")
+    }
+
     static func parseInput(_ rawInput: String) async -> ParseResult {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .unrecognized }
@@ -35,16 +49,27 @@ enum MapLinkParser {
             return await parseBandMapsDeepLink(initialURL)
         }
 
-        // 3. Follow Google Maps / Apple Maps short links (maps.app.goo.gl, goo.gl/maps)
-        let resolvedURL: URL
+        // 3. Follow Google Maps / Apple Maps short links (maps.app.goo.gl, goo.gl/maps) & inspect HTML fallback
+        var resolvedURL = initialURL
+        var htmlBody: String? = nil
         if let host = initialURL.host?.lowercased(),
-           host.contains("goo.gl") || host.contains("g.co") {
-            resolvedURL = await resolveRedirectURL(initialURL) ?? initialURL
-        } else {
-            resolvedURL = initialURL
+           host.contains("goo.gl") || host.contains("g.co") || host.contains("google.") {
+            let fetched = await fetchRedirectAndBody(initialURL)
+            if let finalURL = fetched.url { resolvedURL = finalURL }
+            htmlBody = fetched.html
         }
 
-        return parseResolvedMapURL(resolvedURL, originalText: trimmed)
+        let urlResult = parseResolvedMapURL(resolvedURL, originalText: trimmed)
+        if case .place = urlResult {
+            return urlResult
+        }
+
+        // 4. Fallback: extract exact pin coordinates & og:title from Google Maps mobile HTML wrapper
+        if let html = htmlBody, let htmlPlace = parseCoordinatesFromHTML(html, fallbackTitle: trimmed) {
+            return .place(htmlPlace)
+        }
+
+        return urlResult
     }
 
     static func parseBandMapsDeepLink(_ url: URL) async -> ParseResult {
@@ -115,24 +140,58 @@ enum MapLinkParser {
         return .query(originalText)
     }
 
-    private static func resolveRedirectURL(_ shortURL: URL) async -> URL? {
+    private static func fetchRedirectAndBody(_ shortURL: URL) async -> (url: URL?, html: String?) {
         var request = URLRequest(url: shortURL)
-        request.httpMethod = "HEAD"
-        request.timeoutInterval = 6
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
+        request.httpMethod = "GET"
+        request.timeoutInterval = 8
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            return response.url
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let capped = data.prefix(160_000)
+            let html = String(data: capped, encoding: .utf8) ?? String(data: capped, encoding: .isoLatin1)
+            return (response.url, html)
         } catch {
-            // Retry with GET in case HEAD is blocked
-            request.httpMethod = "GET"
-            do {
-                let (_, response) = try await URLSession.shared.data(for: request)
-                return response.url
-            } catch {
-                return nil
+            return (nil, nil)
+        }
+    }
+
+    private static func parseCoordinatesFromHTML(_ html: String, fallbackTitle: String) -> MapPlace? {
+        let patterns = [
+            #"!3d(-?\d{1,2}\.\d{4,})!4d(-?\d{1,3}\.\d{4,})"#,
+            #"center=(-?\d{1,2}\.\d{4,})(?:%2C|,)(-?\d{1,3}\.\d{4,})"#,
+            #"ll=(-?\d{1,2}\.\d{4,})(?:%2C|,)(-?\d{1,3}\.\d{4,})"#,
+            #"/@(-?\d{1,2}\.\d{4,}),(-?\d{1,3}\.\d{4,})"#
+        ]
+        var foundCoord: CLLocationCoordinate2D? = nil
+        for pattern in patterns {
+            if let coord = matchRegexPair(pattern: pattern, in: html) {
+                foundCoord = coord
+                break
             }
         }
+        guard let coord = foundCoord else { return nil }
+
+        // Try reading friendly place title from <meta property="og:title" content="...">
+        var title = "Điểm từ Google Maps"
+        if let regex = try? NSRegularExpression(pattern: #"property="og:title"\s+content="([^"]+)""#),
+           let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+           match.numberOfRanges >= 2,
+           let r = Range(match.range(at: 1), in: html) {
+            let rawTitle = String(html[r])
+                .replacingOccurrences(of: " · Google Maps", with: "")
+                .replacingOccurrences(of: " - Google Maps", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawTitle.isEmpty && rawTitle.lowercased() != "google maps" {
+                title = rawTitle
+            }
+        } else if !fallbackTitle.lowercased().hasPrefix("http") {
+            let firstLine = fallbackTitle.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !firstLine.isEmpty && firstLine.count <= 60 {
+                title = firstLine
+            }
+        }
+
+        return MapPlace(name: title, subtitle: "Nhập từ Google Maps", coordinate: coord)
     }
 
     private static func extractPlaceName(from url: URL, queryItems: [URLQueryItem]) -> String? {

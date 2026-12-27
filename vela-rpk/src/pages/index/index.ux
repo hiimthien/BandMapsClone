@@ -2,8 +2,14 @@
   <div class="page">
     <!-- Full-Screen 212x520 Real Apple Maps (swipe to pan map, tap to dismiss popup or recenter!) -->
     <stack class="full-stack" ontouchstart="onTouchStart" ontouchend="onTouchEnd">
-      <!-- Layer 1: Full-bleed 212x520 Map Image (live Apple Maps JPEG from iPhone) -->
-      <image class="full-map-img" src="{{ activeMapSrc }}"></image>
+      <!-- Layer 1: Full-bleed 212x520 Map Image that glides smoothly in real-time between PNG refreshes -->
+      <image class="full-map-img" style="left: {{ mapOffX }}px; top: {{ mapOffY }}px;" src="{{ activeMapSrc }}"></image>
+
+      <!-- Layer 1.5: Real-Time Smooth GPS Navigation Chevron (tracks live GPS at ~3 Hz over BLE!) -->
+      <div class="gps-puck-wrap" if="{{ liveFramesCount > 0 }}" style="left: {{ puckLeft }}px; top: {{ puckTop }}px;">
+        <div class="gps-puck-halo"></div>
+        <image class="gps-puck-img" src="/common/icons/chevron.png"></image>
+      </div>
 
       <!-- Layer 2: Slim Floating Top & Bottom HUD Pills (leaves >75% pure map!) -->
       <div class="hud-layer">
@@ -117,6 +123,11 @@ export default {
     liveMapUri: '',
     liveSlot: 0,
     liveFramesCount: 0,
+    displayedImgId: -1,
+    mapOffX: 0,
+    mapOffY: 0,
+    puckX: 106,
+    puckY: 338,
     rxProgressText: '',
     phoneConnected: false,
     isPanned: false,
@@ -124,6 +135,12 @@ export default {
   },
 
   computed: {
+    puckLeft() {
+      return Math.round(this.puckX - 16)
+    },
+    puckTop() {
+      return Math.round(this.puckY - 16)
+    },
     safeDir() {
       return VALID_DIRS.indexOf(this.dir) >= 0 ? this.dir : 'S'
     },
@@ -209,6 +226,8 @@ export default {
     this.imgId = -1
     this.imgTotal = 0
     this.imgReceived = 0
+    this.imgAnchorX = 106
+    this.imgAnchorY = 338
     this.touchStartX = 0
     this.touchStartY = 0
     this.lastPopupAlertKey = ''
@@ -364,6 +383,8 @@ export default {
       this.imgTotal = pkt.n
       this.imgReceived = 0
       this.imgChunks = new Array(pkt.n)
+      if (typeof pkt.ax === 'number') this.imgAnchorX = pkt.ax
+      if (typeof pkt.ay === 'number') this.imgAnchorY = pkt.ay
     }
     if (!this.imgChunks || pkt.i < 0 || pkt.i >= this.imgTotal) return
     if (!this.imgChunks[pkt.i]) {
@@ -376,6 +397,9 @@ export default {
     }
     if (this.imgReceived === this.imgTotal) {
       const fullB64 = this.imgChunks.join('')
+      const finishedId = this.imgId
+      const ax = this.imgAnchorX
+      const ay = this.imgAnchorY
       this.imgChunks = null
       try {
         const bytes = decodeBase64ToUint8Array(fullB64)
@@ -389,6 +413,11 @@ export default {
           append: false,
           success: () => {
             this.liveSlot = nextSlot
+            this.displayedImgId = finishedId
+            this.mapOffX = 0
+            this.mapOffY = 0
+            this.puckX = ax
+            this.puckY = ay
             this.liveMapUri = targetUri
             this.liveFramesCount++
             if (this.rxProgressText) this.rxProgressText = ''
@@ -427,6 +456,13 @@ export default {
     if (this.alertLevel !== nextAlrt) this.alertLevel = nextAlrt
     const nextEx = p.ex || 0
     if (this.exitNumber !== nextEx) this.exitNumber = nextEx
+    // Apply smooth real-time map glide & live GPS puck position ONLY when synced to the displayed PNG
+    if (typeof p.mid === 'number' && p.mid === this.displayedImgId && !this.isPanned) {
+      if (typeof p.ox === 'number' && this.mapOffX !== p.ox) this.mapOffX = p.ox
+      if (typeof p.oy === 'number' && this.mapOffY !== p.oy) this.mapOffY = p.oy
+      if (typeof p.px === 'number' && this.puckX !== p.px) this.puckX = p.px
+      if (typeof p.py === 'number' && this.puckY !== p.py) this.puckY = p.py
+    }
     // Automatically re-enable turn popup when entering a brand new turn alert
     const popupKey = `${nextDir}|${nextAlrt}|${p.road || ''}`
     if (nextAlrt === 0) {
@@ -467,8 +503,30 @@ export default {
 }
 
 .full-map-img {
+  position: absolute;
   width: 212px;
   height: 520px;
+}
+
+.gps-puck-wrap {
+  position: absolute;
+  width: 32px;
+  height: 32px;
+  justify-content: center;
+  align-items: center;
+}
+
+.gps-puck-halo {
+  position: absolute;
+  width: 32px;
+  height: 32px;
+  border-radius: 16px;
+  background-color: rgba(36, 178, 255, 0.28);
+}
+
+.gps-puck-img {
+  width: 24px;
+  height: 24px;
 }
 
 .hud-layer {

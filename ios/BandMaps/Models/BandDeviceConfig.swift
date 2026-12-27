@@ -75,6 +75,10 @@ struct BandDeviceConfig: Codable, Equatable {
     var sunlightHighContrast: Bool = false
     /// Mini-map look-ahead radius in meters (150 = city alleys, 260 = balanced, 420 = highway)
     var miniMapZoomMeters: Int = 260
+    /// Optional Goong.io Vietnam API key (free tier) for ultra-accurate VN alley/house search
+    var goongApiKey: String? = nil
+    /// Optional Google Places API key for direct Google Maps search inside BandMaps
+    var googlePlacesApiKey: String? = nil
 
     var normalizedAuthKeyHex: String {
         authKeyHex

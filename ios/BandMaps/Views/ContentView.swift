@@ -23,6 +23,8 @@ struct ContentView: View {
     @State private var showBandPreview = true
     @State private var showSpeedOverrideDialog = false
     @State private var incomingLinkBanner: String?
+    @State private var detectedClipboardLink: String?
+    @State private var lastPasteboardChangeCount: Int = -1
     @State private var isFollowingCamera: Bool = true
     @State private var lastSnapshotTime: Date = .distantPast
     @State private var lastSnapshotLocation: CLLocation?
@@ -122,6 +124,31 @@ struct ContentView: View {
                     topBrowsingBar
                         .padding(.horizontal, 14)
                         .padding(.top, 8)
+                }
+
+                if let clipLink = detectedClipboardLink {
+                    HStack(spacing: 8) {
+                        Button {
+                            let link = clipLink
+                            withAnimation { detectedClipboardLink = nil }
+                            handleClipboardMapLink(link)
+                        } label: {
+                            Label("Nhận thấy link Google Maps — Bấm dẫn đường ngay!", systemImage: "location.magnifyingglass")
+                                .font(.caption.bold())
+                                .foregroundStyle(.black)
+                        }
+                        Button {
+                            withAnimation { detectedClipboardLink = nil }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.black.opacity(0.65))
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.green, in: Capsule())
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
                 if let banner = incomingLinkBanner {
@@ -240,6 +267,9 @@ struct ContentView: View {
             handleIncomingDeepLink(url)
         }
         .onAppear {
+            if lastPasteboardChangeCount < 0 {
+                lastPasteboardChangeCount = UIPasteboard.general.changeCount
+            }
             voiceService.isMuted = !bandManager.config.voiceGuidanceEnabled
             locationManager.requestPermissions()
             locationManager.startUpdating(backgroundEnabled: false)
@@ -253,17 +283,31 @@ struct ContentView: View {
         .task(id: bandManager.isVelaAppReady) {
             UIApplication.shared.isIdleTimerDisabled = bandManager.isVelaAppReady
             guard bandManager.isVelaAppReady else { return }
-            // Continuously mirror real Apple Maps 212x520 + telemetry to Mi Band 10 every 4.5s (even while browsing!)
+            // Continuously mirror real Apple Maps 212x520 + telemetry to Mi Band 10 (2.2s navigating / 4s idle)
             pushCurrentMapAndTelemetry(force: true)
             while !Task.isCancelled && bandManager.isVelaAppReady {
-                try? await Task.sleep(nanoseconds: 4_500_000_000)
+                let sleepNs: UInt64 = navService.isNavigating ? 2_200_000_000 : 4_000_000_000
+                try? await Task.sleep(nanoseconds: sleepNs)
                 guard !Task.isCancelled && bandManager.isVelaAppReady else { break }
                 pushCurrentMapAndTelemetry(force: false)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                checkClipboardForSharedMapLink()
             }
         }
         .onChange(of: locationManager.currentLocation) { _, newLoc in
             guard let loc = newLoc else { return }
             handleLocationTick(loc)
+        }
+        .onChange(of: locationManager.headingDegrees) { _, newHeading in
+            guard bandManager.isVelaAppReady, let loc = locationManager.currentLocation else { return }
+            var diff = abs(newHeading - lastSnapshotHeading).truncatingRemainder(dividingBy: 360)
+            if diff > 180 { diff = 360 - diff }
+            if diff >= 12 {
+                captureAndStreamLiveMap(coordinate: loc.coordinate, heading: newHeading, force: false)
+            }
         }
     }
 
@@ -692,10 +736,26 @@ struct ContentView: View {
     }
 
     private func handleIncomingDeepLink(_ url: URL) {
+        handleClipboardMapLink(url.absoluteString)
+    }
+
+    private func checkClipboardForSharedMapLink() {
+        let currentCount = UIPasteboard.general.changeCount
+        guard currentCount != lastPasteboardChangeCount else { return }
+        lastPasteboardChangeCount = currentCount
+        guard let str = UIPasteboard.general.string,
+              MapLinkParser.looksLikeMapLinkOrCoordinate(str) else { return }
+        withAnimation {
+            detectedClipboardLink = str
+        }
+    }
+
+    private func handleClipboardMapLink(_ rawText: String) {
         let center = locationManager.currentLocation?.coordinate
             ?? CLLocationCoordinate2D(latitude: 10.7769, longitude: 106.7009)
+        showTransientBanner("Đang phân tích vị trí từ Google Maps...")
         Task {
-            let parsed = await MapLinkParser.parseInput(url.absoluteString)
+            let parsed = await MapLinkParser.parseInput(rawText)
             switch parsed {
             case .place(let place):
                 showTransientBanner("Đã nhận điểm đến: \(place.name)")
@@ -884,7 +944,7 @@ struct ContentView: View {
             projected = MiniMapRenderer.ProjectionResult(points: [], nextTurnPoint: nil)
         }
 
-        // 6. Push telemetry payload to Mi Band 10 (BLE Vela + ANCS fallback)
+        // 6. Push telemetry + real-time map glide & GPS puck coordinates to Mi Band 10 (~3 Hz over BLE!)
         bandManager.pushNavigationUpdate(
             isActive: true,
             maneuver: navService.currentManeuver,
@@ -898,10 +958,11 @@ struct ContentView: View {
             currentSpeedKmh: locationManager.speedKmh,
             speedLimitKmh: effectiveSpeedLimit,
             miniMapPoints: projected.points,
-            nextTurnPoint: projected.nextTurnPoint
+            nextTurnPoint: projected.nextTurnPoint,
+            currentCoordinate: location.coordinate
         )
 
-        // 7. Capture & stream real live Apple Maps 212x520 JPEG snapshot every ~4.5s to Mi Band 10!
+        // 7. Stream fresh heading-up Apple Maps 212x520 RGBA PNG every ~1.6s when moving or turning!
         captureAndStreamLiveMap(
             coordinate: location.coordinate,
             heading: locationManager.headingDegrees,
@@ -939,7 +1000,8 @@ struct ContentView: View {
                 currentSpeedKmh: locationManager.speedKmh,
                 speedLimitKmh: effectiveSpeedLimit,
                 miniMapPoints: projected.points,
-                nextTurnPoint: projected.nextTurnPoint
+                nextTurnPoint: projected.nextTurnPoint,
+                currentCoordinate: coord
             )
         } else {
             let label = navService.selectedDestination?.name ?? "Vị trí hiện tại"
@@ -955,7 +1017,8 @@ struct ContentView: View {
                 currentSpeedKmh: locationManager.speedKmh,
                 speedLimitKmh: effectiveSpeedLimit,
                 miniMapPoints: [],
-                nextTurnPoint: nil
+                nextTurnPoint: nil,
+                currentCoordinate: coord
             )
         }
 
@@ -965,16 +1028,16 @@ struct ContentView: View {
     private func captureAndStreamLiveMap(coordinate: CLLocationCoordinate2D, heading: Double, force: Bool) {
         guard !isRenderingSnapshot else { return }
         let now = Date()
-        let minInterval: TimeInterval = force ? 0.5 : 3.5
+        let minInterval: TimeInterval = force ? 0.35 : (navService.isNavigating ? 1.6 : 2.6)
         guard now.timeIntervalSince(lastSnapshotTime) >= minInterval else { return }
 
-        // Smart movement / heading gate: avoid wasting BLE bandwidth & watch MCU when stopped at red light
+        // Responsive movement / heading gate (6m or 8 deg) so walking & city riding stay smoothly heading-up!
         if !force, let prevLoc = lastSnapshotLocation {
             let movedMeters = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
                 .distance(from: prevLoc)
             var headingDiff = abs(heading - lastSnapshotHeading).truncatingRemainder(dividingBy: 360)
             if headingDiff > 180 { headingDiff = 360 - headingDiff }
-            if movedMeters < 18 && headingDiff < 15 && now.timeIntervalSince(lastSnapshotTime) < 18 {
+            if movedMeters < 6 && headingDiff < 8 && now.timeIntervalSince(lastSnapshotTime) < 12 {
                 return
             }
         }
@@ -996,7 +1059,7 @@ struct ContentView: View {
         let panRight = watchPanRightMeters
         Task {
             defer { isRenderingSnapshot = false }
-            if let jpeg = await MiniMapRenderer.renderLiveAppleMapJPEG(
+            if let snap = await MiniMapRenderer.renderLiveAppleMapSnapshot(
                 polyline: poly,
                 userLocation: coordinate,
                 headingDegrees: heading,
@@ -1005,7 +1068,7 @@ struct ContentView: View {
                 panForwardMeters: panFwd,
                 panRightMeters: panRight
             ) {
-                bandManager.pushLiveMapSnapshotIfDue(jpeg, force: force)
+                bandManager.pushLiveMapSnapshotIfDue(snap, force: force)
             }
         }
     }

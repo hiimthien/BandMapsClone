@@ -6,6 +6,7 @@ struct SearchSheetView: View {
     @EnvironmentObject private var navService: MapNavigationService
     @EnvironmentObject private var locationManager: LocationManager
     @EnvironmentObject private var savedPlaces: SavedPlacesStore
+    @EnvironmentObject private var bandManager: MiBandManager
     @Environment(\.dismiss) private var dismiss
 
     let onSelectPlace: (MapPlace) -> Void
@@ -13,6 +14,10 @@ struct SearchSheetView: View {
     @FocusState private var isSearchFocused: Bool
     @State private var pasteStatusMessage: String?
     @State private var isResolvingLink = false
+
+    private var trimmedQuery: String {
+        navService.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private let quickSamples: [MapPlace] = [
         MapPlace(name: "Chợ Bến Thành", subtitle: "Quận 1, TP. Hồ Chí Minh", coordinate: CLLocationCoordinate2D(latitude: 10.7725, longitude: 106.6980)),
@@ -133,6 +138,63 @@ struct SearchSheetView: View {
 
                 // Results List
                 List {
+                    // 1-Tap Google Maps Jump Helper whenever user types a place Apple Maps might miss
+                    if trimmedQuery.count >= 2 {
+                        Section {
+                            Button {
+                                openInGoogleMaps(query: trimmedQuery)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "map.fill")
+                                        .foregroundStyle(.green)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Tìm \"\(trimmedQuery)\" trên Google Maps")
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text("Tìm xong bấm Chia sẻ → Sao chép liên kết rồi quay lại BandMaps (tự nhận link!)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "arrow.up.right.square")
+                                        .foregroundStyle(.cyan)
+                                }
+                            }
+                        }
+                    }
+
+                    if !navService.extendedResults.isEmpty || navService.isSearchingExtended {
+                        Section {
+                            if navService.isSearchingExtended && navService.extendedResults.isEmpty {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                    Text("Đang dò thêm địa chỉ hẻm / xã Việt Nam...")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            ForEach(navService.extendedResults) { place in
+                                Button {
+                                    chooseAndDismiss(place)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(place.name)
+                                            .font(.body.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        Text(place.subtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        } header: {
+                            Text("Kết quả mở rộng Việt Nam (OSM / Goong / Google)")
+                        }
+                    }
+
                     if !navService.searchCompletions.isEmpty {
                         Section("Gợi ý Apple Maps") {
                             ForEach(navService.searchCompletions, id: \.self) { completion in
@@ -274,6 +336,26 @@ struct SearchSheetView: View {
                     navService.updateSearchRegion(center: loc)
                 }
             }
+            .onChange(of: navService.searchQuery) { _, newValue in
+                let center = locationManager.currentLocation?.coordinate
+                    ?? CLLocationCoordinate2D(latitude: 10.7769, longitude: 106.7009)
+                navService.scheduleExtendedSearch(
+                    query: newValue,
+                    near: center,
+                    goongApiKey: bandManager.config.goongApiKey,
+                    googleApiKey: bandManager.config.googlePlacesApiKey
+                )
+            }
+        }
+    }
+
+    private func openInGoogleMaps(query: String) {
+        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        if let appURL = URL(string: "comgooglemaps://?q=\(encoded)"),
+           UIApplication.shared.canOpenURL(appURL) {
+            UIApplication.shared.open(appURL)
+        } else if let webURL = URL(string: "https://www.google.com/maps/search/?api=1&query=\(encoded)") {
+            UIApplication.shared.open(webURL)
         }
     }
 

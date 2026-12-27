@@ -62,12 +62,31 @@ struct BandPreviewCapsuleView: View {
 
             // Active Full-Screen 212x520 AMOLED Map + Floating HUD Overlay
             ZStack {
-                // Layer 1: Full-Bleed Edge-to-Edge Live Apple Maps Snapshot (or zoomed-out vector fallback)
+                // Layer 1: Full-Bleed Edge-to-Edge Live Apple Maps Snapshot + Live Gliding GPS Puck
                 if let snapshotImg = liveMapImage {
-                    Image(uiImage: snapshotImg)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: baseWidth, height: baseHeight)
+                    ZStack {
+                        Image(uiImage: snapshotImg)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: baseWidth, height: baseHeight)
+                            .offset(x: CGFloat(payload.ox ?? 0), y: CGFloat(payload.oy ?? 0))
+
+                        // Live GPS puck synced 1:1 with Mi Band 10 overlay
+                        ZStack {
+                            Circle()
+                                .fill(Color.cyan.opacity(0.28))
+                                .frame(width: 30, height: 30)
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 18, height: 18)
+                            Image(systemName: "location.north.fill")
+                                .font(.system(size: 11, weight: .black))
+                                .foregroundStyle(Color.blue)
+                        }
+                        .position(x: CGFloat(payload.px ?? 106), y: CGFloat(payload.py ?? 338))
+                    }
+                    .frame(width: baseWidth, height: baseHeight)
+                    .clipped()
                 } else {
                 Canvas { context, size in
                     let mapBg = isSunlightMode

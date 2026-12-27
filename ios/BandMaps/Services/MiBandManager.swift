@@ -74,11 +74,14 @@ final class MiBandManager: NSObject, ObservableObject {
     private let bundledRpkVersionCode = 15
     private var isInstallingRpk = false
     private var rpkInstallTriedThisSession = false
+    private var rpkFallbackAttempted = false
+    private var rpkUseOpenMemeBandSlice = false
     private var rpkPendingData: Data?
     private var rpkPrepareSliceLength: Int?
     private var rpkTotalParts = 0
     private var rpkAckedParts = 0
     private var rpkVerifyFallbackTask: Task<Void, Never>?
+    private var sessionConfigWatchdogTask: Task<Void, Never>?
 
     private var centralManager: CBCentralManager!
     private var connectedPeripheral: CBPeripheral?
@@ -214,6 +217,8 @@ final class MiBandManager: NSObject, ObservableObject {
         ackWatchdogTask = nil
         rpkVerifyFallbackTask?.cancel()
         rpkVerifyFallbackTask = nil
+        sessionConfigWatchdogTask?.cancel()
+        sessionConfigWatchdogTask = nil
         rxBuffer.removeAll()
         controlFrameQueue.removeAll()
         dataFrameQueue.removeAll()
@@ -225,6 +230,8 @@ final class MiBandManager: NSObject, ObservableObject {
         watchSupportsLiveOverlay = false
         isInstallingRpk = false
         rpkInstallTriedThisSession = false
+        rpkFallbackAttempted = false
+        rpkUseOpenMemeBandSlice = false
         rpkPendingData = nil
         rpkPrepareSliceLength = nil
         rpkTotalParts = 0
@@ -548,6 +555,8 @@ final class MiBandManager: NSObject, ObservableObject {
 
         isInstallingRpk = true
         rpkInstallTriedThisSession = true
+        rpkFallbackAttempted = false
+        rpkUseOpenMemeBandSlice = false
         rpkPendingData = data
         rpkPrepareSliceLength = nil
         rpkTotalParts = 0
@@ -604,7 +613,7 @@ final class MiBandManager: NSObject, ObservableObject {
         let writeType: CBCharacteristicWriteType = tx.properties.contains(.writeWithoutResponse)
             ? .withoutResponse
             : .withResponse
-        let chunkSize = max(20, min(244, peripheral.maximumWriteValueLength(for: writeType)))
+        let chunkSize = max(20, min(182, peripheral.maximumWriteValueLength(for: writeType)))
         var chunks: [(Data, CBCharacteristic)] = []
         chunks.reserveCapacity((frame.count + chunkSize - 1) / chunkSize)
         var offset = 0
@@ -760,6 +769,8 @@ final class MiBandManager: NSObject, ObservableObject {
         for packet in packets {
             switch packet.kind {
             case XiaomiFrame.kindSessionConfig:
+                sessionConfigWatchdogTask?.cancel()
+                sessionConfigWatchdogTask = nil
                 log(.rx, "Nhận SessionConfig OK từ Mi Band 10!")
                 if !sessionOpened {
                     sessionOpened = true
@@ -947,21 +958,25 @@ final class MiBandManager: NSObject, ObservableObject {
                 finishRpkInstallState(statusMessage: "Lỗi truyền tệp: \(reason)", success: false)
                 return
             }
-            // Match OronBox BLE V2 exactly: default sliceLength = 244 (never 4096 on BLE!), fragment = sliceLength - 6
+            // Pass 1: AstroBox/OronBox (slice-6 = 4090B); Pass 2 fallback: OpenMemeBand Band 10 (slice-4 = 4092B)
             let sliceLength = ack.chunkSize ?? rpkPrepareSliceLength ?? 244
+            let overhead = rpkUseOpenMemeBandSlice ? 4 : 6
             let parts = XiaomiBLEProtocol.buildDataUploadParts(
                 uploadType: 64,
                 data: rpkData,
                 resumePosition: ack.resumePosition,
-                sliceLength: sliceLength
+                sliceLength: sliceLength,
+                headerOverhead: overhead
             )
             rpkTotalParts = parts.count
             rpkAckedParts = 0
             rpkInstallProgress = 0.08
-            rpkInstallStatusText = "Đang cài BandMaps lên Mi Band 10... 8%"
+            rpkInstallStatusText = rpkUseOpenMemeBandSlice
+                ? "Đang thử lại chế độ 2 cài BandMaps... 8%"
+                : "Đang cài BandMaps lên Mi Band 10... 8%"
             let p0Hex = parts.first.map { $0.prefix(26).map { String(format: "%02x", $0) }.joined() } ?? ""
             let pLastHex = parts.last.map { $0.suffix(8).map { String(format: "%02x", $0) }.joined() } ?? ""
-            log(.tx, "→ 22/0 OK (ackSlice=\(ack.chunkSize ?? 0), dùng=\(sliceLength)B, resume=\(ack.resumePosition), \(parts.count) gói, \(rpkData.count)B, hdr=\(p0Hex), tail=\(pLastHex))...")
+            log(.tx, "→ 22/0 OK (ackSlice=\(ack.chunkSize ?? 0), dùng=\(sliceLength)B, ovh=\(overhead), resume=\(ack.resumePosition), \(parts.count) gói, \(rpkData.count)B, hdr=\(p0Hex), tail=\(pLastHex))...")
             for part in parts {
                 sendBulkDataPart(part)
             }
@@ -986,6 +1001,23 @@ final class MiBandManager: NSObject, ObservableObject {
                 let rawHex = body.map { String(format: "%02x", $0) }.joined(separator: " ")
                 let msg = res.code == 2 ? "Đồng hồ từ chối chữ ký .rpk (mã 2)" : "Cài đặt thất bại (mã \(res.code), pkg=\(res.packageName))"
                 log(.error, "← 20/2: \(msg) [raw: \(rawHex)]")
+                if res.code == 1 && !rpkFallbackAttempted, let rpkData = rpkPendingData {
+                    rpkFallbackAttempted = true
+                    rpkUseOpenMemeBandSlice = true
+                    rpkTotalParts = 0
+                    rpkAckedParts = 0
+                    rpkInstallProgress = 0.03
+                    rpkInstallStatusText = "Đang tự thử lại chế độ cài chuẩn Band 10 (slice-4)..."
+                    log(.warning, "→ Tự động thử lại chế độ 2 (slice-4 / 4092B + versionCode=114514)...")
+                    pendingPayloads.removeAll()
+                    let retryPrep = bleProtocol.buildPrepareRpkInstallCommand(
+                        packageName: config.velaPackageName,
+                        versionCode: 114514,
+                        size: rpkData.count
+                    )
+                    sendCommand(retryPrep, encrypted: true, urgent: true)
+                    return
+                }
                 finishRpkInstallState(statusMessage: msg, success: false)
             }
 
@@ -1362,6 +1394,14 @@ extension MiBandManager: CBPeripheralDelegate {
                 let sessionFrame = self.bleProtocol.buildSessionConfigFrame()
                 self.enqueueControlFrame(sessionFrame)
                 self.log(.tx, "→ SessionConfig (0xA5A5, \(sessionFrame.count)B) qua 005F...")
+                self.sessionConfigWatchdogTask?.cancel()
+                self.sessionConfigWatchdogTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_500_000_000)
+                    guard let self, !Task.isCancelled, !self.sessionOpened, self.connectedPeripheral != nil else { return }
+                    self.log(.warning, "Chưa thấy phản hồi SessionConfig — gửi lại lần 2 (nhớ tắt hẳn Mi Fitness nếu đang chạy nền)...")
+                    let retryFrame = self.bleProtocol.buildSessionConfigFrame()
+                    self.enqueueControlFrame(retryFrame)
+                }
             }
         }
     }

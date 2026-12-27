@@ -34,14 +34,14 @@ enum XiaomiFrame {
         let payload: Data
     }
 
-    /// START_SESSION_REQUEST aligned byte-for-byte with AstroBox / OronBox / OpenMemeBand:
-    /// opcode 1, version 01.00.00, max frame 0xFC00 (64512), TX window 32 (0x0020), timeout 10000ms (0x2710)
+    /// START_SESSION_REQUEST aligned with official iOS MIWBLETransmissionV2 (proven on Band 10 BLE V3 03 00 41):
+    /// opcode 1, version 01.00.00, max frame 0xFC00, TX window 4 (BLE safe — Band 10 BLE ignores txWin=32!), timeout 6000ms (0x1770)
     static let startSessionPayload = Data([
         0x01,
         0x01, 0x03, 0x00, 0x01, 0x00, 0x00,
         0x02, 0x02, 0x00, 0x00, 0xFC,
-        0x03, 0x02, 0x00, 0x20, 0x00,
-        0x04, 0x02, 0x00, 0x10, 0x27
+        0x03, 0x02, 0x00, 0x04, 0x00,
+        0x04, 0x02, 0x00, 0x70, 0x17
     ])
 
     static func crc16arc(_ data: Data) -> UInt16 {
@@ -533,7 +533,8 @@ final class XiaomiBLEProtocol {
         uploadType: UInt8 = 64,
         data: Data,
         resumePosition: Int = 0,
-        sliceLength: Int = 244
+        sliceLength: Int = 244,
+        headerOverhead: Int = 6
     ) -> [Data] {
         let md5 = Data(Insecure.MD5.hash(data: data))
         let safeResume = max(0, min(resumePosition, data.count))
@@ -553,9 +554,10 @@ final class XiaomiBLEProtocol {
         blob.append(body)
         blob.append(Data(bytes: &crcLE, count: 4))
 
-        // Crucial: expectedSliceLength includes 2-byte L2 header (0x02, 0x01) + 4-byte part header = 6 bytes!
+        // OronBox/AstroBox use sliceLength - 6 (2B L2 + 4B part hdr); OpenMemeBand uses sliceLength - 4 (4B part hdr)
         let safeSlice = max(64, sliceLength)
-        let room = safeSlice - 6
+        let safeOverhead = max(4, min(16, headerOverhead))
+        let room = safeSlice - safeOverhead
         let count = max(1, (blob.count + room - 1) / room)
         var parts: [Data] = []
         parts.reserveCapacity(count)
